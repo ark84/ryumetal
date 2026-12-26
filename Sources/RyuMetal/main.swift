@@ -1974,8 +1974,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             ? .spatial : scalerMode
     }
     // Quality governor: GPU budget 7.5ms at 120Hz (90% of vsync,
-    // scaled with refresh, capped 15ms). Sustained EMA over budget
-    // degrades one stage at a time, cheapest quality loss first:
+    // scaled with refresh, capped 15ms). Degrade requires BOTH
+    // sustained EMA over budget AND actually missing vsync
+    // (draw fps >1.5 under refresh): GPU 7.6ms at a steady
+    // 119.9fps fits the 8.34ms interval and must not degrade
+    // (Ryu's DV8+VT test, 2026-12-26, reached L2 at full fps).
+    // One stage at a time, cheapest quality loss first:
     //   1 motion blur off (saves the accum pass; a step down in
     //     alpha would save nothing, the pass cost is fixed)
     //   2 post sharpen+deband off (kernels skip neighbour taps;
@@ -1992,12 +1996,25 @@ final class Renderer: NSObject, MTKViewDelegate {
     var governorEnabled = true
     var governorDirty = false
     var governorLevel = 0 // 0 full ... 3 max degrade
-    var governorHighSince: Double? = nil
-    var governorLowSince: Double? = nil
+    // Leaky accumulators, not since-timers: a single non-qualifying
+    // draw must not reset 1.5s of evidence (VRR flicker did exactly
+    // that, 2026-12-26: GPU 17.36ms, Draw 96.9, Governor stayed L0).
+    var governorHighAccum: Double = 0
+    var governorLowAccum: Double = 0
+    var governorLastCheck: Double = 0
     var governorCooldownUntil: Double = 0
+    // Nominal vsync interval + missed-vsync fraction from the
+    // presented-interval ring. refreshInterval EMA follows missed
+    // intervals (16.69ms), so refreshHz sinks toward drawFPS under
+    // VRR and "draw < refresh-1.5" flickers. Nominal = p10 of ring
+    // (8.34ms at 119.88Hz even while missing; 16.67 on a 60Hz panel).
+    var govNominalMs: Double = 0
+    var govMissedFrac: Double = 0
+    var govRingCheckedAt: Double = 0
     var governorBudgetMs: Double {
-        refreshInterval > 0
-            ? min(15, max(4, refreshInterval * 900)) : 7.5
+        govNominalMs > 0 ? min(15, max(4, govNominalMs * 0.9))
+            : (refreshInterval > 0
+                ? min(15, max(4, refreshInterval * 900)) : 7.5)
     }
     var governorButtonTitle: String {
         if !governorEnabled { return "Gov" }
@@ -2036,49 +2053,78 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     func resetGovernor() {
         governorLevel = 0
-        governorHighSince = nil; governorLowSince = nil
+        governorHighAccum = 0; governorLowAccum = 0
         governorCooldownUntil = 0
     }
     // Per draw, after scalerBypass is known (stage 3 applicability).
     func updateGovernor(now: Double) {
         guard governorEnabled, staticFrame == nil,
               let player, !player.isPaused else {
-            governorHighSince = nil; governorLowSince = nil
+            governorHighAccum = 0; governorLowAccum = 0
+            governorLastCheck = now
             return
         }
-        gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
-        guard gpuAvg > 0 else { return } // no samples yet, not headroom
+        gpuStatsLock.lock(); let gpuAvg = gpuMsAvg
+        let intervals = presentedIntervals; gpuStatsLock.unlock()
+        guard gpuAvg > 0 else { governorLastCheck = now; return }
+        // Refresh nominal/missed evidence at 4Hz from the ring.
+        if now - govRingCheckedAt >= 0.25, intervals.count >= 30 {
+            govRingCheckedAt = now
+            let recent = Array(intervals.suffix(240)).sorted()
+            govNominalMs = recent[max(0, recent.count / 10)]
+            let missLine = govNominalMs * 1.5
+            govMissedFrac = Double(recent.filter { $0 > missLine }.count)
+                / Double(recent.count)
+        }
         let budget = governorBudgetMs
-        if gpuAvg > budget {
-            governorLowSince = nil
-            if governorHighSince == nil { governorHighSince = now }
-            guard now - governorHighSince! >= 1.5,
+        let nominalHz = govNominalMs > 0 ? 1000.0 / govNominalMs
+            : (refreshInterval > 0 ? 1.0 / refreshInterval : 120)
+        // Missing vsync = presented intervals actually spanning
+        // >1.5 nominal periods, or draw rate well under nominal.
+        // GPU 9.99ms at Draw 119.8/p99 8.34: missed ~0, no degrade
+        // (preserved 2026-12-26 fix). GPU 17.36/Draw 96.9/p99 16.69:
+        // missed ~19%, degrade.
+        let missingVsync = govMissedFrac > 0.02
+            || (drawFPS > 0 && drawFPS < nominalHz - 4)
+        let healthyFPS = govMissedFrac < 0.005
+            && drawFPS >= nominalHz - 1.5
+        let dt = governorLastCheck > 0
+            ? min(0.1, max(0, now - governorLastCheck)) : 0
+        governorLastCheck = now
+        if gpuAvg > budget && missingVsync {
+            governorLowAccum = 0
+            governorHighAccum += dt
+            guard governorHighAccum >= 1.5,
                   now >= governorCooldownUntil else { return }
             var next = governorLevel + 1
             while next <= 3 && !governorStageApplicable(next) { next += 1 }
-            governorHighSince = nil
+            governorHighAccum = 0
             guard next <= 3 else { return } // already max useful degrade
             governorLevel = next
             governorCooldownUntil = now + 2
             if next == 3 { needsTemporalReset = true }
             accumValid = false
-            print(String(format: "RyuMetal governor: L%d %@ (GPU EMA %.2fms > budget %.2fms)",
-                         next, governorStageName(next), gpuAvg, budget))
+            print(String(format: "RyuMetal governor: L%d %@ (GPU EMA %.2fms > budget %.2fms, draw %.1ffps, missed %.0f%%)",
+                         next, governorStageName(next), gpuAvg, budget,
+                         drawFPS, govMissedFrac * 100))
             fflush(stdout)
             onOSD?(String(format: "Governor L%d: %@ (GPU %.1fms)",
                           next, governorStageName(next), gpuAvg))
-        } else if gpuAvg < budget - 1.5 {
-            governorHighSince = nil
-            guard governorLevel > 0 else { governorLowSince = nil; return }
-            if governorLowSince == nil { governorLowSince = now }
-            guard now - governorLowSince! >= 5,
+        } else if gpuAvg < budget - 1.5
+                    || (healthyFPS && govNominalMs > 0
+                        && gpuAvg < govNominalMs) {
+            // Restore on real headroom, or on sustained full fps
+            // with GPU inside the nominal interval (a degrade that
+            // fixed fps must not stick in the hysteresis band).
+            governorHighAccum = max(0, governorHighAccum - dt * 0.5)
+            guard governorLevel > 0 else { governorLowAccum = 0; return }
+            governorLowAccum += dt
+            guard governorLowAccum >= 5,
                   now >= governorCooldownUntil else { return }
             var next = governorLevel - 1
-            // Restoring a no-op stage changes nothing; keep going
-            // until a stage that was actually degraded is restored.
             while next > 0 && !governorStageApplicable(next + 1) { next -= 1 }
             governorLevel = next
-            governorLowSince = nil
+            governorLowAccum = 0
             governorCooldownUntil = now + 2
             if next < 3 { needsTemporalReset = true }
             accumValid = false
@@ -2088,8 +2134,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             onOSD?(next == 0 ? "Governor: Full quality restored"
                              : "Governor L\(next): \(governorStageName(next))")
         } else {
-            // Hysteresis band: neither degrade nor restore counts.
-            governorHighSince = nil; governorLowSince = nil
+            // Hysteresis band: evidence decays, never hard-resets.
+            governorHighAccum = max(0, governorHighAccum - dt * 0.5)
+            governorLowAccum = max(0, governorLowAccum - dt * 0.5)
         }
     }
     func toggleGovernor() -> String {
@@ -2500,6 +2547,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     var droppedFrames = 0   // decoded frames superseded before display
     var lateFrames = 0      // displayed >50ms after PTS
     var drawFPS: Double = 0
+    // Presented-interval ring (last ~5s at 120Hz) for p50/p99/max
+    // frame time in Stats: averages hide the spikes that read as
+    // stutter. Guarded by gpuStatsLock (presented handler queue).
+    var presentedIntervals: [Double] = []
     var drawCountWindow = 0
     var checkpointDraw = 0
     var drawWindowStart = Date.timeIntervalSinceReferenceDate
@@ -2625,7 +2676,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     let flowQueue = DispatchQueue(label: "ryumetal.opticalflow", qos: .default)
     // VT / RIFE generated intermediates, computed a pair ahead like
     // Vision flow: phases [0.25, 0.5, 0.75] BGRA pixel buffers per pair.
-    let genQueue = DispatchQueue(label: "ryumetal.generated", qos: .default)
+    let genQueue = DispatchQueue(label: "ryumetal.generated", qos: .default, attributes: .concurrent) // VT pool of 2: 55ms/pair serial cannot hold 41.7ms interval
     let genLock = NSLock()
     var genCache: [String: [CVPixelBuffer]] = [:]
     var genComputingKeys: Set<String> = []
@@ -2654,10 +2705,34 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
     var genFailedModes: Set<String> = [] // log/fallback once per mode+reason class
-    var vtProcessor: Any? = nil // VTFrameProcessor (macOS 26), Any for availability
+    var vtProcessor: Any? = nil // legacy single session, unused by pool
+    var vtPool: [(id: Int, proc: Any, w: Int, h: Int, fmt: OSType, busy: Bool)] = [] // genLock
+    var vtPoolCreating = 0 // sessions being started, genLock: reserve
+    // the slot BEFORE startSession, else concurrent first jobs all
+    // see count<2, create >2 wrong-dims sessions (rejected-size
+    // attempt first), and the winning canvas attempt then waits
+    // forever for a pool slot that can never free (2026-12-26:
+    // VT avg 0.0, no-gen, Blend fallback all run).
+    var vtPoolNextID = 0 // genLock; index shifts on evict, id doesn't
+    let vtPoolSem = DispatchSemaphore(value: 0)
+    var genHitCount = 0 // generatedPhaseBuffer hits, genLock
+    var genMissCount = 0 // generatedPhaseBuffer misses, genLock
+    let rifeSem = DispatchSemaphore(value: 1) // RIFE model stays serial
     var vtSessionSize: (Int, Int)? = nil
     var vtSessionFormat: OSType = 0 // BGRA/P010 attempted first, NV12 420v in practice
     var vtMsAvg: Double = 0 // EMA of computeVT, guarded by genLock
+    var vtPrepMsAvg: Double = 0 // EMA CPU input conversion, genLock
+    var vtProcessMsAvg: Double = 0 // EMA VT process() wait, genLock
+    var vtGPUPipeline: MTLComputePipelineState? = nil // genLock
+    var vtGPUPipelineFailed = false // genLock; CPU prep fallback
+    var vtGPUQueue: MTLCommandQueue? = nil // genLock; dedicated so
+    // prep waitUntilCompleted never queues behind draw buffers
+    var vtPrepSource = "" // "GPU"/"CPU" last VT input path, genLock
+    // One-entry converted VT input cache: pair (A,B) then (B,C)
+    // would reconvert B; the buffer is read-only VT input, reuse
+    // is safe. Keyed by pts+generation+dims+format+range, genLock.
+    var vtInputCacheKey = ""
+    var vtInputCacheBuffer: CVPixelBuffer? = nil
     var vtHardFailKeys: Set<String> = [] // dims|hdr VT rejected: don't retry every pair
     var vtFallbackReason = "" // last VT rejection, shown in stats (main thread)
     // Successful VT attempt per native dims|hdr (native, or downscaled
@@ -2809,14 +2884,36 @@ final class Renderer: NSObject, MTKViewDelegate {
                          sdrExpansion.peak(headroom: edrHeadroom))
                 : "  SDR->HDR \(sdrExpansion.label) (inactive: \(curFrame?.isHDR == true ? "HDR source" : "EDR off"))"
         }
+        // Plain-words verdict, not format names: future Ryu should not
+        // need to remember what rgba16Float/bgra8 mean (2026-12-26).
+        // EDR on = float processing preserved to the display (the
+        // 12-bit HDMI mode then carries real intermediate values, so
+        // gradients stay smooth). EDR off = 8-bit output surface; a
+        // 12-bit HDMI mode only pads it. VT/RIFE generated frames are
+        // 8-bit even when real frames keep full source precision.
+        let precisionLine: String
+        if !edrActive {
+            precisionLine = edrEnabled
+                ? "Precision: 8-BIT OUTPUT — EDR unavailable\n  check TV HDR mode / display headroom"
+                : "Precision: 8-BIT OUTPUT — turn EDR on\n  smoother gradients; HDMI bit depth only pads this"
+        } else if smoothMode == .vt || smoothMode == .rife {
+            precisionLine = "Precision: MOSTLY FULL — nothing to change\n  \(smoothMode.name) generated frames 8-bit (dithered input)"
+        } else {
+            precisionLine = "Precision: FULL — nothing to change\n  float processing preserved to display, smooth gradients"
+        }
+        outputLine += "\n" + precisionLine
         thumbLock.lock(); let thumbReady = thumbImages.count
         let thumbTotal = thumbSlotCount; thumbLock.unlock()
         outputLine += "\nEffects: MotionBlur \(effectiveMotionBlur.label)\(governorEnabled && governorLevel >= 1 && motionBlur != .off ? " (governor, pref \(motionBlur.label))" : "")  Thumbs \(thumbReady)/\(thumbTotal)"
         gpuStatsLock.lock(); let govGPU = gpuMsAvg; gpuStatsLock.unlock()
         outputLine += governorEnabled
-            ? String(format: "\nGovernor: On L%d/3 budget %.1fms GPU %.2fms%@",
+            ? String(format: "\nGovernor: On L%d/3 budget %.1fms GPU %.2fms%@ — %@",
                      governorLevel, governorBudgetMs, govGPU,
-                     governorLevel > 0 ? " (\(governorStageName(governorLevel)))" : "")
+                     governorLevel > 0 ? " (\(governorStageName(governorLevel)))" : "",
+                     govMissedFrac > 0.02
+                        ? String(format: "missing vsync %.0f%%, will degrade quality to recover fps",
+                                 govMissedFrac * 100)
+                        : "holding vsync, full quality kept")
             : "\nGovernor: Off"
         outputLine += "\nTemplate: \(templateMode.label)\(appliedTemplateName.isEmpty ? "" : " -> \(appliedTemplateName)")\(templatePending ? " (pending)" : "")"
         outputLine += "\n" + frameGraph.statsLine(enabled: graphEnabled)
@@ -2828,6 +2925,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             lines.append("Video: \(st.videoCodec) \(st.width)x\(st.height) \(fps) \(br)")
             lines.append("Decoder: \(st.hardwareDecode ? "VideoToolbox (hw\(st.zeroCopy ? ", zero-copy" : ", copy"))" : "Software")")
             lines.append(String(format: "Display: %.1f Hz  Draw: %.1f fps", refresh, drawFPS))
+            gpuStatsLock.lock(); let intervals = presentedIntervals; gpuStatsLock.unlock()
+            if intervals.count >= 30 {
+                let sorted = intervals.sorted()
+                let p50 = sorted[sorted.count / 2]
+                let p99 = sorted[min(sorted.count - 1,
+                                     Int(Double(sorted.count) * 0.99))]
+                lines.append(String(
+                    format: "Frame time: p50 %.2f  p99 %.2f  max %.2f ms (last %d)",
+                    p50, p99, sorted.last ?? 0, sorted.count))
+            }
             lines.append(String(format: "Frames: dropped %d  late %d  queue %d/%d  buffer %.2fs",
                                 droppedFrames, lateFrames,
                                 st.queueDepth, st.queueCap, st.bufferSeconds))
@@ -2841,13 +2948,31 @@ final class Renderer: NSObject, MTKViewDelegate {
                 flowLock.lock(); let avg = flowMsAvg; flowLock.unlock()
                 lines.append(String(format: "Smooth: Flow (flow avg %.1f ms)", avg))
             } else if smoothMode == .vt {
-                genLock.lock(); let avg = vtMsAvg; genLock.unlock()
+                genLock.lock()
+                let avg = vtMsAvg, prep = vtPrepMsAvg, proc = vtProcessMsAvg
+                let prepSrc = vtPrepSource
+                genLock.unlock()
                 let fmt = vtSessionFormat == 0 ? "-" : Player.fourCC(vtSessionFormat)
-                var line = String(format: "Smooth: VT (avg %.1f ms, %@", avg, fmt)
+                var line = String(
+                    format: "Smooth: VT (avg %.1f ms = prep %.1f %@ + process %.1f, %@",
+                    avg, prep, prepSrc.isEmpty ? "" : prepSrc, proc, fmt)
                 if !vtInputLabel.isEmpty { line += ", \(vtInputLabel)" }
                 line += ")"
                 if !vtFallbackReason.isEmpty { line += " fallback Blend: \(vtFallbackReason)" }
                 lines.append(line)
+                genLock.lock()
+                let hits = genHitCount, misses = genMissCount
+                let cacheN = genCache.count, computingN = genComputingKeys.count
+                let poolN = vtPool.count
+                genLock.unlock()
+                let total = hits + misses
+                let hitPct = total > 0 ? hits * 100 / total : 0
+                lines.append(String(
+                    format: "Gen frames: hit %d%% (%d/%d) cache %d computing %d pool %d \u{2014} %@",
+                    hitPct, hits, misses, cacheN, computingN, poolN,
+                    total == 0 ? "no generated draws yet"
+                        : hitPct >= 80 ? "VT keeping up"
+                        : "VT behind, Blend fallback on misses"))
             } else {
                 lines.append("Smooth: \(smoothName)")
             }
@@ -4629,8 +4754,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // format VTLowLatencyFrameInterpolation accepts on macOS 26
     // (log 2026-12-26: "has 420v" for BGRA and P010 attempts), so it
     // is the last-resort VT attempt for both SDR and HDR. HDR keeps
-    // PQ/HLG BT.2020 code values in 8-bit (10->8 bit truncation of
-    // generated frames only; real frames stay P010) with HDR color
+    // PQ/HLG BT.2020 code values in 8-bit (dithered 10->8 conversion
+    // for generated frames only; real frames stay P010) with HDR color
     // attachments; generated NV12 is converted back through the
     // planar SDR kernel (BT.2020) + HDR RGB tone-map in draw.
     func makeScaledNV12Buffer(_ f: VideoFrame, tw: Int, th: Int) -> CVPixelBuffer? {
@@ -4676,6 +4801,34 @@ final class Renderer: NSObject, MTKViewDelegate {
                 || f.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
                 || f.yPlane != nil
             let uvW = (f.width + 1) / 2, uvH = (f.height + 1) / 2
+            // Dithered 16->8 conversion (2026-12-26): plain >>8
+            // truncation banded generated frames and biased them
+            // half a code dark. Adding a per-pixel hash threshold
+            // before the shift keeps sub-8-bit detail spatially;
+            // upscale/deband/post average it back to smooth
+            // gradients. Seed varies per frame (pts) so the pattern
+            // does not sit fixed on screen; prev/next seeds differ,
+            // so VT interpolation averages the noise further.
+            let ditherSeed = UInt32(truncatingIfNeeded: Int(f.pts * 24000))
+                &* 0x27D4EB2F
+            func dithered8(_ v16: UInt16, _ x: Int, _ y: Int,
+                           _ seed: UInt32, full: Bool,
+                           chroma: Bool) -> UInt8 {
+                var h = UInt32(truncatingIfNeeded: x) &* 0x9E3779B1
+                    ^ UInt32(truncatingIfNeeded: y) &* 0x85EBCA6B ^ seed
+                h ^= h >> 13; h &*= 0xC2B2AE35; h ^= h >> 16
+                let thr = Int(h & 0xFF)
+                let v = Int(v16)
+                let limited16: Int
+                if !full {
+                    limited16 = v
+                } else if chroma {
+                    limited16 = 128 * 256 + (v - 32768) * 224 / 255
+                } else {
+                    limited16 = 16 * 256 + v * 219 / 255
+                }
+                return UInt8(min(255, max(0, (limited16 + thr) >> 8)))
+            }
             let ok: Bool? = withFramePlanes(f) { srcY, srcYRow, srcUV, srcUVRow in
                 if tenBit {
                     // Scale 16-bit, then >>8 of MSB-packed P010 =
@@ -4694,9 +4847,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                         let dRow = dstY.advanced(by: y * dstYRow)
                             .assumingMemoryBound(to: UInt8.self)
                         for x in 0..<tw {
-                            var v = Int(tY[y * tw + x] >> 8)
-                            if f.fullRange { v = 16 + v * 219 / 255 }
-                            dRow[x] = UInt8(min(255, max(0, v)))
+                            dRow[x] = dithered8(tY[y * tw + x], x, y,
+                                                ditherSeed,
+                                                full: f.fullRange,
+                                                chroma: false)
                         }
                     }
                     var cb = [UInt16](repeating: 0, count: uvW * uvH)
@@ -4740,14 +4894,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                         let dRow = dstUV.advanced(by: y * dstUVRow)
                             .assumingMemoryBound(to: UInt8.self)
                         for x in 0..<tUvW {
-                            var cbv = Int(tCb[y * tUvW + x] >> 8)
-                            var crv = Int(tCr[y * tUvW + x] >> 8)
-                            if f.fullRange {
-                                cbv = 128 + (cbv - 128) * 224 / 255
-                                crv = 128 + (crv - 128) * 224 / 255
-                            }
-                            dRow[x * 2] = UInt8(min(255, max(0, cbv)))
-                            dRow[x * 2 + 1] = UInt8(min(255, max(0, crv)))
+                            dRow[x * 2] = dithered8(
+                                tCb[y * tUvW + x], x, y,
+                                ditherSeed ^ 0x9E3779B9,
+                                full: f.fullRange, chroma: true)
+                            dRow[x * 2 + 1] = dithered8(
+                                tCr[y * tUvW + x], x, y,
+                                ditherSeed ^ 0x85EBCA6B,
+                                full: f.fullRange, chroma: true)
                         }
                     }
                     return true
@@ -5097,6 +5251,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let key = genKey(c, n)
         genLock.lock()
         let buffers = genCache[key]
+        if buffers?.count == 3 { genHitCount += 1 } else { genMissCount += 1 }
         genLock.unlock()
         guard let buffers, buffers.count == 3 else {
             maybeComputeGenerated()
@@ -5112,6 +5267,22 @@ final class Renderer: NSObject, MTKViewDelegate {
             || tex!.pixelFormat != .bgra8Unorm {
             tex = makeBGRAtexture(width: width, height: height)
         }
+    }
+    // Already Spatial-upscaled VT phase for this pair, if cached.
+    // Phase-repeat draws (alpha .4/.6 both map to phase .5 at
+    // 24->120Hz) reuse it and skip the NV12->BGRA + tone-map
+    // conversion entirely: its result would be discarded anyway
+    // because the upscale cache hits (2026-12-26 GPU audit).
+    func cachedGenUpscaled(c: VideoFrame, n: VideoFrame, alpha: Float,
+                           outW: Int, outH: Int,
+                           format: MTLPixelFormat) -> MTLTexture? {
+        let prefix = "vt:\(flowKey((c.pts, n.pts)))|vt|"
+        guard genUpscaledKey.hasPrefix(prefix),
+              genUpscaledKey.hasSuffix("|\(outW)x\(outH)"),
+              let tex = genUpscaledTextures[Self.phaseIndex(alpha)],
+              tex.width == outW, tex.height == outH,
+              tex.pixelFormat == format else { return nil }
+        return tex
     }
     // SDR generated BGRA/NV12 -> BGRA texture for post/scaler.
     // Buffer dims, not source dims: downscaled VT input (<=1920 wide
@@ -5197,14 +5368,19 @@ final class Renderer: NSObject, MTKViewDelegate {
             else { return false }
             ensureBGRAtexture(&genConvertedTexture, width: bw, height: bh)
             ensureTexture(&out, format: hdrIntermediateFormat, width: bw, height: bh)
-            guard let mid = genConvertedTexture, let out,
-                  let enc = cmd.makeComputeCommandEncoder()
+            guard let mid = genConvertedTexture, let out
             else { return false }
             var gf = c
             gf.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             gf.fullRange = false
             gf.colorMatrix = 2 // BT.2020
+            // Encoder must be created AFTER encodeSDRPlanar: it makes
+            // its own encoder on cmd, and a second encoder while this
+            // one was open asserted in Metal (crash 2026-12-26,
+            // tryCoalescingPreviousComputeCommandEncoder).
             encodeSDRPlanar(cmd, y: yTex, uv: uvTex, out: mid, frame: gf)
+            guard let enc = cmd.makeComputeCommandEncoder()
+            else { return false }
             enc.setComputePipelineState(hdrPipeline)
             enc.setTexture(mid, index: 0)
             enc.setTexture(out, index: 1)
@@ -5313,7 +5489,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // wide-or-HDR (VT there may run slower than realtime; stale
         // backlog helps nobody, Blend covers while behind).
         let wide = c.width > 2560 || c.isHDR
-        let maxPairs = wide ? 3 : 6
+        let maxPairs = 6 // deeper lead: pair compute ~55ms > interval
         var chain: [VideoFrame] = [c, n]
         if let upcoming = player?.peekFrames(maxPairs + 1) {
             for f in upcoming where f.generation == c.generation
@@ -5348,7 +5524,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if mode == .vt {
                     buffers = self.computeVT(prev: a, next: b)
                 } else {
+                    self.rifeSem.wait()
                     buffers = self.computeRIFE(prev: a, next: b)
+                    self.rifeSem.signal()
                 }
                 self.genLock.lock()
                 if let buffers, buffers.count == 3, epoch == self.genEpoch {
@@ -5357,7 +5535,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 self.genComputingKeys.remove(key)
                 let genFailed = buffers == nil
                 // 4K/HDR phases are ~28MB/pair: keep fewer cached.
-                self.pruneGenCacheLocked(limit: wide ? 4 : 12)
+                self.pruneGenCacheLocked(limit: wide ? 8 : 12)
                 self.genLock.unlock()
                 if genFailed {
                     // Hard-fail/fallback: start Vision flow now instead
@@ -5418,6 +5596,224 @@ final class Renderer: NSObject, MTKViewDelegate {
                    srcUV.advanced(by: y * srcUVRow), cw)
         }
         return canvas
+    }
+    // GPU-written VT NV12 input (2026-12-26): Metal kernel scales
+    // the zero-copy source planes and writes dithered 420v directly
+    // into the IOSurface planes VT reads, replacing the CPU
+    // conversion measured at 11.2ms/pair (4K DV8) / 6.1ms (anime).
+    // Same geometry/dither/range semantics as makeScaledNV12Buffer
+    // + embedNV12InCanvas (bilinear, hash-threshold dither with pts
+    // seed, full-range compression in the limited domain, canvas
+    // borders Y=16 UV=128). Any failure returns nil and the caller
+    // falls back to the CPU path; non-zero-copy sources (yPlane /
+    // BGRA) always take CPU. Runs on the gen queue: own command
+    // buffer on the shared queue, waited before VT process().
+    func makeGPUNV12Buffer(_ f: VideoFrame, canvasW: Int, canvasH: Int,
+                           contentW: Int, contentH: Int) -> CVPixelBuffer? {
+        let nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        guard let srcPB = f.pixelBuffer,
+              CVPixelBufferGetPlaneCount(srcPB) >= 2,
+              f.pixelFormat != kCVPixelFormatType_32BGRA else {
+            genLogOnce("vt-gpu-input-src",
+                       "RyuMetal VT: GPU NV12 input unavailable (non-zero-copy source), CPU prep")
+            return nil
+        }
+        let tenBit = f.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || f.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        genLock.lock()
+        var pipeline = vtGPUPipeline
+        let pipelineFailed = vtGPUPipelineFailed
+        genLock.unlock()
+        if pipeline == nil && !pipelineFailed {
+            let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VTNV12Uniforms { int srcW; int srcH;
+                                    int contentW; int contentH;
+                                    int offsetX; int offsetY;
+                                    int tenBit; int fullRange;
+                                    int chroma; uint seed; };
+            static uint vtHash(uint x, uint y, uint seed) {
+                uint h = x * 0x9E3779B1u ^ y * 0x85EBCA6Bu ^ seed;
+                h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+                return h & 0xFFu;
+            }
+            // Hardware bilinear: manual 4-read sampling was the prep
+            // cost (uncached reads per output texel).
+            constexpr sampler vtSampler(coord::normalized,
+                                        filter::linear,
+                                        address::clamp_to_edge);
+            kernel void vtNV12(texture2d<float, access::sample> srcTex [[texture(0)]],
+                               texture2d<float, access::write> dstTex [[texture(1)]],
+                               constant VTNV12Uniforms &u [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+                if (gid.x >= dstTex.get_width()
+                    || gid.y >= dstTex.get_height()) return;
+                int cx = int(gid.x) - u.offsetX;
+                int cy = int(gid.y) - u.offsetY;
+                if (cx < 0 || cy < 0 || cx >= u.contentW
+                    || cy >= u.contentH) {
+                    float border = u.chroma != 0 ? 128.0 / 255.0
+                                                 : 16.0 / 255.0;
+                    dstTex.write(float4(border, border, 0.0, 1.0), gid);
+                    return;
+                }
+                float2 pos = (float2(cx, cy) + 0.5)
+                    * float2(u.srcW, u.srcH)
+                    / float2(u.contentW, u.contentH) - 0.5;
+                float2 s = srcTex.sample(
+                    vtSampler,
+                    (pos + 0.5) / float2(u.srcW, u.srcH)).rg;
+                float2 out;
+                if (u.tenBit != 0) {
+                    float2 v16 = s * 65535.0;
+                    float2 limited16;
+                    if (u.fullRange == 0) {
+                        limited16 = v16;
+                    } else if (u.chroma != 0) {
+                        limited16 = 32768.0
+                            + (v16 - 32768.0) * (224.0 / 255.0);
+                    } else {
+                        limited16 = 4096.0 + v16 * (219.0 / 255.0);
+                    }
+                    uint salt = u.chroma != 0 ? 0x9E3779B9u : 0u;
+                    float thr0 = float(vtHash(uint(cx), uint(cy),
+                                              u.seed ^ salt));
+                    float thr1 = float(vtHash(uint(cx), uint(cy),
+                                              u.seed ^ 0x85EBCA6Bu));
+                    out = clamp(floor((limited16
+                                       + float2(thr0, thr1)) / 256.0),
+                                0.0, 255.0) / 255.0;
+                } else {
+                    float2 v8 = s * 255.0;
+                    float2 limited8;
+                    if (u.fullRange == 0) {
+                        limited8 = v8;
+                    } else if (u.chroma != 0) {
+                        limited8 = 128.0
+                            + (v8 - 128.0) * (224.0 / 255.0);
+                    } else {
+                        limited8 = 16.0 + v8 * (219.0 / 255.0);
+                    }
+                    out = clamp(limited8, 0.0, 255.0) / 255.0;
+                }
+                dstTex.write(float4(out.x, out.y, 0.0, 1.0), gid);
+            }
+            """
+            if let lib = try? device.makeLibrary(source: src, options: nil),
+               let fn = lib.makeFunction(name: "vtNV12") {
+                pipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            genLock.lock()
+            vtGPUPipeline = pipeline
+            if pipeline == nil { vtGPUPipelineFailed = true }
+            genLock.unlock()
+            if pipeline == nil {
+                genLogOnce("vt-gpu-input-pipeline",
+                           "RyuMetal VT: GPU NV12 input pipeline failed, CPU prep")
+                return nil
+            }
+        }
+        guard let pipeline else { return nil }
+        genLock.lock()
+        if vtGPUQueue == nil { vtGPUQueue = device.makeCommandQueue() }
+        let prepQueue = vtGPUQueue
+        genLock.unlock()
+        guard let prepQueue else { return nil }
+        guard let pb = makeVTBuffer(width: canvasW, height: canvasH,
+                                    format: nv12, hdr: f.isHDR,
+                                    hlg: f.isHLG) else {
+            genLogOnce("vt-gpu-input-alloc",
+                       "RyuMetal VT: GPU NV12 input alloc failed, CPU prep")
+            return nil
+        }
+        if !f.isHDR {
+            CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                                  kCVImageBufferColorPrimaries_ITU_R_709_2,
+                                  .shouldPropagate)
+            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                                  kCVImageBufferTransferFunction_ITU_R_709_2,
+                                  .shouldPropagate)
+            CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                                  f.colorMatrix == 0
+                                    ? kCVImageBufferYCbCrMatrix_ITU_R_601_4
+                                    : kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                                  .shouldPropagate)
+        }
+        let srcUvW = (f.width + 1) / 2, srcUvH = (f.height + 1) / 2
+        let dstUvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+        let dstUvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+        let yFmt: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
+        let uvFmt: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
+        guard let (srcYRef, srcY) = makeCVTexture(
+                srcPB, plane: 0, format: yFmt,
+                width: f.width, height: f.height),
+              let (srcUVRef, srcUV) = makeCVTexture(
+                srcPB, plane: 1, format: uvFmt,
+                width: srcUvW, height: srcUvH),
+              let (dstYRef, dstY) = makeCVTexture(
+                pb, plane: 0, format: .r8Unorm,
+                width: canvasW, height: canvasH),
+              let (dstUVRef, dstUV) = makeCVTexture(
+                pb, plane: 1, format: .rg8Unorm,
+                width: dstUvW, height: dstUvH),
+              let cmd = prepQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            genLogOnce("vt-gpu-input-texture",
+                       "RyuMetal VT: GPU NV12 input texture failed, CPU prep")
+            return nil
+        }
+        _ = (srcYRef, srcUVRef, dstYRef, dstUVRef) // keep alive to wait
+        struct VTNV12Uniforms {
+            var srcW: Int32; var srcH: Int32
+            var contentW: Int32; var contentH: Int32
+            var offsetX: Int32; var offsetY: Int32
+            var tenBit: Int32; var fullRange: Int32
+            var chroma: Int32; var seed: UInt32
+        }
+        let seed = UInt32(truncatingIfNeeded: Int(f.pts * 24000))
+            &* 0x27D4EB2F
+        let ox = ((canvasW - contentW) / 2) & ~1
+        let oy = ((canvasH - contentH) / 2) & ~1
+        enc.setComputePipelineState(pipeline)
+        var yU = VTNV12Uniforms(
+            srcW: Int32(f.width), srcH: Int32(f.height),
+            contentW: Int32(contentW), contentH: Int32(contentH),
+            offsetX: Int32(ox), offsetY: Int32(oy),
+            tenBit: tenBit ? 1 : 0, fullRange: f.fullRange ? 1 : 0,
+            chroma: 0, seed: seed)
+        enc.setTexture(srcY, index: 0)
+        enc.setTexture(dstY, index: 1)
+        enc.setBytes(&yU, length: MemoryLayout<VTNV12Uniforms>.size,
+                     index: 0)
+        enc.dispatchThreads(
+            MTLSize(width: canvasW, height: canvasH, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        var uvU = VTNV12Uniforms(
+            srcW: Int32(srcUvW), srcH: Int32(srcUvH),
+            contentW: Int32((contentW + 1) / 2),
+            contentH: Int32((contentH + 1) / 2),
+            offsetX: Int32(ox / 2), offsetY: Int32(oy / 2),
+            tenBit: tenBit ? 1 : 0, fullRange: f.fullRange ? 1 : 0,
+            chroma: 1, seed: seed)
+        enc.setTexture(srcUV, index: 0)
+        enc.setTexture(dstUV, index: 1)
+        enc.setBytes(&uvU, length: MemoryLayout<VTNV12Uniforms>.size,
+                     index: 0)
+        enc.dispatchThreads(
+            MTLSize(width: dstUvW, height: dstUvH, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        if cmd.status == .error {
+            genLogOnce("vt-gpu-input-cmd",
+                       "RyuMetal VT: GPU NV12 input command failed, CPU prep")
+            return nil
+        }
+        genLogOnce("vt-gpu-input-active",
+                   "RyuMetal VT: GPU NV12 input active")
+        return pb
     }
     // Crop the letterboxed content back out of a generated canvas
     // frame, so downstream sees plain content-sized NV12 as before.
@@ -5655,41 +6051,110 @@ final class Renderer: NSObject, MTKViewDelegate {
         let w = prev.width, h = prev.height, hdr = prev.isHDR
         let aw = att.width, ah = att.height, wanted = att.format
         let p010 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        guard VTLowLatencyFrameInterpolationConfiguration.isSupported,
+              let config = VTLowLatencyFrameInterpolationConfiguration(
+                  frameWidth: aw, frameHeight: ah,
+                  numberOfInterpolatedFrames: 3)
+        else {
+            return (nil, "config rejected \(aw)x\(ah)\(hdr ? " HDR" : "")")
+        }
+        guard config.supportedPixelFormats.contains(wanted) else {
+            let supported = config.supportedPixelFormats
+                .map { Player.fourCC($0) }.joined(separator: ",")
+            return (nil, "\(Player.fourCC(wanted)) unsupported at "
+                    + "\(aw)x\(ah) (has \(supported))")
+        }
+        // Session pool (2): one VT pair takes ~55ms > 41.7ms pair
+        // interval, so a single serial session falls behind forever
+        // and generated frames never reach the draw (no-gen).
         let processor: VTFrameProcessor
-        if let existing = vtProcessor as? VTFrameProcessor,
-           let size = vtSessionSize, size.0 == aw, size.1 == ah,
-           vtSessionFormat == wanted {
-            processor = existing
-        } else {
-            guard VTLowLatencyFrameInterpolationConfiguration.isSupported,
-                  let config = VTLowLatencyFrameInterpolationConfiguration(
-                      frameWidth: aw, frameHeight: ah,
-                      numberOfInterpolatedFrames: 3)
-            else {
-                return (nil, "config rejected \(aw)x\(ah)\(hdr ? " HDR" : "")")
+        var poolID = -1
+        while true {
+            genLock.lock()
+            if let i = vtPool.firstIndex(where: {
+                !$0.busy && $0.w == aw && $0.h == ah && $0.fmt == wanted }) {
+                vtPool[i].busy = true; poolID = vtPool[i].id
+                processor = vtPool[i].proc as! VTFrameProcessor
+                genLock.unlock(); break
             }
-            guard config.supportedPixelFormats.contains(wanted) else {
-                let supported = config.supportedPixelFormats
-                    .map { Player.fourCC($0) }.joined(separator: ",")
-                return (nil, "\(Player.fourCC(wanted)) unsupported at "
-                        + "\(aw)x\(ah) (has \(supported))")
+            // Create if a slot is free counting in-flight creations,
+            // or evict an idle wrong-dims session to make room --
+            // never wait for a matching session nobody can create.
+            var canCreate = vtPool.count + vtPoolCreating < 2
+            if !canCreate,
+               let i = vtPool.firstIndex(where: { !$0.busy }) {
+                vtPool.remove(at: i)
+                canCreate = true
             }
-            let proc = VTFrameProcessor()
-            do { try proc.startSession(configuration: config) } catch {
-                return (nil, "session failed \(aw)x\(ah): \(error)")
+            if canCreate { vtPoolCreating += 1 }
+            genLock.unlock()
+            if canCreate {
+                let proc = VTFrameProcessor()
+                do { try proc.startSession(configuration: config) } catch {
+                    genLock.lock(); vtPoolCreating -= 1; genLock.unlock()
+                    vtPoolSem.signal() // wake a waiter to retry create
+                    return (nil, "session failed \(aw)x\(ah): \(error)")
+                }
+                genLock.lock()
+                vtPoolCreating -= 1
+                vtPoolNextID += 1
+                poolID = vtPoolNextID
+                vtPool.append((id: poolID, proc: proc, w: aw, h: ah,
+                               fmt: wanted, busy: true))
+                vtSessionFormat = wanted
+                genLock.unlock()
+                processor = proc
+                print("RyuMetal VT: low-latency interpolation session "
+                      + "\(att.label) \(Player.fourCC(wanted))"
+                      + "\(hdr ? " HDR" : "") phases 0.25/0.5/0.75")
+                fflush(stdout)
+                break
             }
-            vtProcessor = proc; vtSessionSize = (aw, ah)
-            vtSessionFormat = wanted
-            processor = proc
-            print("RyuMetal VT: low-latency interpolation session "
-                  + "\(att.label) \(Player.fourCC(wanted))"
-                  + "\(hdr ? " HDR" : "") phases 0.25/0.5/0.75")
-            fflush(stdout)
+            vtPoolSem.wait()
+        }
+        defer {
+            genLock.lock()
+            if let i = vtPool.firstIndex(where: { $0.id == poolID }) {
+                vtPool[i].busy = false
+            }
+            genLock.unlock()
+            vtPoolSem.signal()
         }
         func inputBuffer(_ f: VideoFrame) -> CVPixelBuffer? {
             if wanted == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
                 let cw = att.contentWidth > 0 ? att.contentWidth : aw
                 let ch = att.contentHeight > 0 ? att.contentHeight : ah
+                // Exact-size NV12 limited passes through untouched.
+                if cw == aw, ch == ah, cw == f.width, ch == f.height,
+                   !f.fullRange, let pb = f.pixelBuffer,
+                   CVPixelBufferGetPixelFormatType(pb) == wanted,
+                   CVPixelBufferGetWidth(pb) == cw,
+                   CVPixelBufferGetHeight(pb) == ch {
+                    return pb
+                }
+                let cacheKey = "\(f.pts)|\(f.generation)|\(f.width)x\(f.height)"
+                    + "|\(aw)x\(ah)|\(cw)x\(ch)|\(f.pixelFormat)"
+                    + "|\(f.fullRange)|\(f.isHDR)|\(f.isHLG)"
+                genLock.lock()
+                let cached = vtInputCacheKey == cacheKey
+                    ? vtInputCacheBuffer : nil
+                genLock.unlock()
+                if let cached {
+                    genLock.lock(); vtPrepSource = "GPU"; genLock.unlock()
+                    return cached
+                }
+                if let gpu = makeGPUNV12Buffer(f, canvasW: aw,
+                                               canvasH: ah,
+                                               contentW: cw,
+                                               contentH: ch) {
+                    genLock.lock()
+                    vtPrepSource = "GPU"
+                    vtInputCacheKey = cacheKey
+                    vtInputCacheBuffer = gpu
+                    genLock.unlock()
+                    return gpu
+                }
+                genLock.lock(); vtPrepSource = "CPU"; genLock.unlock()
                 guard let content = makeScaledNV12Buffer(f, tw: cw, th: ch)
                 else { return nil }
                 if cw == aw && ch == ah { return content }
@@ -5712,11 +6177,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             return makeScaledBGRABuffer(f, tw: aw, th: ah)
         }
+        let prepT0 = Date()
         guard let prevPB = inputBuffer(prev), let nextPB = inputBuffer(next)
         else {
             return (nil, wanted == p010 ? "HDR source is not P010"
                                         : "input conversion failed \(Player.fourCC(wanted))")
         }
+        let prepMs = Date().timeIntervalSince(prepT0) * 1000
         let phases: [Float] = [0.25, 0.5, 0.75]
         var destinations: [CVPixelBuffer] = []
         for _ in phases {
@@ -5757,6 +6224,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // queue via a semaphore so pair-ahead ordering is preserved.
         let sem = DispatchSemaphore(value: 0)
         var processError: Error? = nil
+        let processT0 = Date()
         Task {
             do {
                 for try await _ in processor.process(parameters: parameters) {}
@@ -5769,6 +6237,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let processError {
             return (nil, "process failed \(aw)x\(ah): \(processError)")
         }
+        let processMs = Date().timeIntervalSince(processT0) * 1000
+        genLock.lock()
+        vtPrepMsAvg = vtPrepMsAvg == 0 ? prepMs
+            : vtPrepMsAvg + (prepMs - vtPrepMsAvg) * 0.1
+        vtProcessMsAvg = vtProcessMsAvg == 0 ? processMs
+            : vtProcessMsAvg + (processMs - vtProcessMsAvg) * 0.1
+        genLock.unlock()
         // Padded canvas: crop generated phases back to content size.
         let cw = att.contentWidth > 0 ? att.contentWidth : aw
         let ch = att.contentHeight > 0 ? att.contentHeight : ah
@@ -6237,7 +6712,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         flowLock.lock(); flowCache.removeAll(); flowLock.unlock()
         lastAlphaPair = nil; lastAlpha = -1
         adaptiveHighSince = nil; adaptiveLowSince = nil // seek hold time must not count as sustained GPU load/headroom
-        governorHighSince = nil; governorLowSince = nil // governor level kept, timers restart
+        governorHighAccum = 0; governorLowAccum = 0 // governor level kept, evidence restarts
         needsTemporalReset = true
         awaitingCompleteFrame = true
         forcePresentAfterSeek = true
@@ -6724,12 +7199,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     // MARK: Motion blur (fused into post / fused tone-map)
-    // The mix with the half-res previous blurred frame now happens
+    // The mix with the half-res previous blurred frame happens
     // inside the post kernel (SDR/root) and applyPost (fused HDR),
     // eliminating the old separate full-res drawable read+write
     // pass every vsync. What remains separate is the accumulation
     // update: quarter threads, reads the just-written drawable
-    // (L2-hot) 2x2 per texel, writes half-res average. prepare
+    // (L2-hot) 2x2 per texel, writes half-res average; the mix
+    // bilinear-upsamples it. Quarter-res accum was tried
+    // 2026-12-26 (blurAccum 1.45->0.60ms) but Ryu's eye clearly
+    // saw worse anime quality, so half-res is the floor. prepare
     // decides reset/alpha and allocates ping-pong slots before the
     // post encode; encodeAccumUpdate runs after it and swaps slots.
     struct MotionBlurState {
@@ -6780,7 +7258,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             if !playing { accumValid = false }
             return nil
         }
-        let halfW = (outW + 1) / 2, halfH = (outH + 1) / 2
+        let halfW = (outW + 1) / 2, halfH = (outH + 1) / 2 // quarter-res tried 2026-12-26, Ryu eye: anime clearly worse, reverted
         for i in accumTextures.indices {
             if accumTextures[i]?.width != halfW
                 || accumTextures[i]?.height != halfH
@@ -7099,7 +7577,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // Motion blur fused into post: mix with half-res prev
             // blurred frame here instead of a separate full-res
             // drawable read+write pass (accum update stays separate,
-            // quarter threads). Drawable domain, after EDR expansion,
+            // 1/16 threads). Drawable domain, after EDR expansion,
             // exactly where the old final pass mixed.
             if (u.blurAlpha > 0.001) {
                 float2 hp = (float2(gid) + 0.5)
@@ -7628,6 +8106,15 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if dt > 0.004 && dt < 0.02 {
                     self.refreshInterval += (dt - self.refreshInterval) * 0.1
                 }
+                if dt > 0.001 && dt < 0.1 {
+                    self.gpuStatsLock.lock()
+                    self.presentedIntervals.append(dt * 1000)
+                    if self.presentedIntervals.count > 600 {
+                        self.presentedIntervals.removeFirst(
+                            self.presentedIntervals.count - 600)
+                    }
+                    self.gpuStatsLock.unlock()
+                }
             }
             self.lastPresentedHost = d.presentedTime
         }
@@ -8076,8 +8563,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // blur mix fused in-line (blurState alpha/prev), straight to
         // the drawable. Returns false only if no encoder/pipeline.
         func encodePost(cmd: MTLCommandBuffer, postInput: MTLTexture) -> Bool {
-            guard let postPipeline, let enc = cmd.makeComputeCommandEncoder()
-            else { return false }
+            guard let postPipeline else { return false }
             struct PostUniforms { var offset: SIMD2<Int32>; var outSize: SIMD2<Int32>
                                   var sharpenAmt: Float; var debandAmt: Float
                                   var sigmoidAmt: Float; var grainAmt: Float
@@ -8090,6 +8576,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             let postEDRMode: Float = !edrActive ? 0
                 : (postInput.pixelFormat == .rgba16Float
                    && curFrame?.isHDR == true) ? 2 : 1
+            let expandPeak: Float = sdrExpansionActive
+                ? sdrExpansion.peak(headroom: edrHeadroom) : 0
+            guard let enc = cmd.makeComputeCommandEncoder() else { return false }
             var uniforms = PostUniforms(offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
                                         outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
                                         sharpenAmt: pp.sharpen, debandAmt: pp.deband,
@@ -8097,9 +8586,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                         ditherAmt: pp.dither,
                                         seed: Float(frameIndex % 1024) * 17.0,
                                         edrMode: postEDRMode,
-                                        expandPeak: sdrExpansionActive
-                                            ? sdrExpansion.peak(headroom: edrHeadroom)
-                                            : 0,
+                                        expandPeak: expandPeak,
                                         blurAlpha: blurState?.alpha ?? 0,
                                         pad: 0)
             enc.setComputePipelineState(postPipeline)
@@ -8726,15 +9213,34 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !rootDone, !fusedDone, smoothMode == .vt,
            interpAlpha > 0.001, interpAlpha < 0.999, !pairCut,
            let c = curFrame, c.isHDR, let n = nextFrameData, n.isHDR {
-            vtHDRDone = generatedHDRTexture(cmd: cmd, c: c, n: n,
-                                            alpha: interpAlpha, out: &interpTexture)
-            if vtHDRDone, let interpTexture { baseTex = interpTexture }
+            if let cached = cachedGenUpscaled(
+                c: c, n: n, alpha: interpAlpha, outW: outW, outH: outH,
+                format: hdrIntermediateFormat) {
+                baseTex = cached; vtHDRDone = true
+            } else {
+                vtHDRDone = generatedHDRTexture(cmd: cmd, c: c, n: n,
+                                                alpha: interpAlpha, out: &interpTexture)
+                if vtHDRDone, let interpTexture { baseTex = interpTexture }
+            }
         }
         if !rootDone, !fusedDone, !vtHDRDone, curFrame?.planarHDR == true, let yTexture, let uvTexture, hdrPlanarPipeline != nil {
             // EDR: rgba16Float linear intermediate; SDR: bgra8 gamma.
             func ensureBGRA(_ tex: inout MTLTexture?) {
                 self.ensureTexture(&tex, format: self.hdrIntermediateFormat,
                                    width: srcTex.width, height: srcTex.height)
+            }
+            // Carry: previous pair's next was tone-mapped into
+            // hdrNextTexture (Blend-miss draws); when it becomes cur,
+            // swap slots instead of re-encoding a full-4K tone-map.
+            if tonemappedCurPTS != curFrame!.pts,
+               tonemappedNextPTS == curFrame!.pts,
+               hdrNextTexture != nil,
+               hdrNextTexture!.width == srcTex.width,
+               hdrNextTexture!.height == srcTex.height,
+               hdrNextTexture!.pixelFormat == hdrIntermediateFormat {
+                swap(&hdrOutTexture, &hdrNextTexture)
+                tonemappedCurPTS = curFrame!.pts
+                tonemappedNextPTS = -1
             }
             ensureBGRA(&hdrOutTexture)
             if let hdrOutTexture {
@@ -8783,10 +9289,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         var vtSDRDone = false
         if !rootDone, !fusedDone, smoothMode == .vt,
            interpAlpha > 0.001, interpAlpha < 0.999, !pairCut,
-           let c = curFrame, c.planarSDR, let n = nextFrameData, n.planarSDR,
-           let genTex = generatedSDRTexture(cmd: cmd, c: c, n: n, alpha: interpAlpha) {
-            baseTex = genTex
-            vtSDRDone = true
+           let c = curFrame, c.planarSDR, let n = nextFrameData, n.planarSDR {
+            if let cached = cachedGenUpscaled(
+                c: c, n: n, alpha: interpAlpha, outW: outW, outH: outH,
+                format: .bgra8Unorm) {
+                baseTex = cached; vtSDRDone = true
+            } else if let genTex = generatedSDRTexture(
+                cmd: cmd, c: c, n: n, alpha: interpAlpha) {
+                baseTex = genTex
+                vtSDRDone = true
+            }
         }
         if !rootDone, !fusedDone, !vtSDRDone, let c = curFrame, c.planarSDR,
            let yTexture, let uvTexture, sdrPlanarPipeline != nil {
@@ -8972,7 +9484,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         } else {
             if !fusedDone { rotateStage("post") }
             if !fusedDone {
-                postEncoded = encodePost(cmd: cmd, postInput: postInput)
+                postEncoded = encodePost(
+                    cmd: cmd, postInput: postInput)
             }
             if let blurState {
                 if postEncoded {

@@ -23,8 +23,14 @@ and HDR tone mapping, and are presented at up to 120 fps.
   Flow / **VideoToolbox low-latency interpolation on the Neural
   Engine** (macOS 26; 4K sources interpolate at a 1080p canvas and
   upscale) / optional RIFE CoreML model if you supply one.
-- **Motion blur**: temporal accumulation (Low/Medium/High), fused
-  into the post pass — helps 24 fps anime pans.
+  VT interpolation runs a pool of 2 sessions (one pair ~55 ms
+  exceeds the 41.7 ms pair interval at 24 fps; pool slots are
+  reserved before session start and idle wrong-size sessions are
+  evicted, so first pairs cannot deadlock the pool). Stats shows
+  a plain Gen-frames hit-rate verdict (VT keeping up / behind).
+- **Motion blur**: temporal accumulation (Low/Medium/High) at
+  half resolution, mix fused into the post pass — helps 24 fps
+  anime pans.
 - **Post profiles**: Anime (chroma reconstruction, deband, adaptive
   sharpen, sigmoid contrast), Film (light deband + grain), Clean, Off.
 - **HDR**: HDR10 / HLG / **Dolby Vision profile 5/8 with RPU dynamic
@@ -102,6 +108,29 @@ at `~/Library/Application Support/RyuMetal/RIFE.mlpackage`.
   framework. Expect rough edges on untested codecs/containers.
 - Dolby Vision is decoded and tone-mapped on the Mac; HDMI output is
   HDR10 PQ / EDR, not a true DV signal to the TV.
+- **Output precision, in plain words:** with EDR on, the chain is
+  10-bit source → float processing → `rgba16Float` surface → macOS →
+  the display's HDMI format (12-bit on the author's LG C3). That is
+  already more precise than a "convert to 12-bit" step; the benefit
+  is smoother gradients / less banding after tone mapping, scaling
+  and interpolation, not extra detail from the source. With EDR off
+  the output surface is `bgra8` (8-bit), so a 12-bit HDMI mode only
+  pads an 8-bit picture. VideoToolbox-interpolated frames are also
+  8-bit (the 10→8 conversion feeding VT is dithered, so sub-8-bit
+  gradient detail survives spatially; that conversion is written by
+  a Metal kernel (hardware bilinear sampler, dedicated queue)
+  straight into the NV12 IOSurface VT reads, each frame converted
+  once and reused as the next pair's previous frame, with the CPU
+  conversion as fallback); real frames keep their source
+  precision. The Stats overlay shows this as a plain-words Precision
+  verdict.
+- **Quality governor:** degrades one stage at a time (motion blur
+  off → post sharpen/deband off → scaler Spatial) only when GPU time
+  is over budget *and* presented intervals show real missed vsyncs
+  (nominal interval from the interval ring, so VRR cannot hide the
+  misses); Stats states the verdict in plain words. VT generated
+  phases are Spatial-upscaled once per pair/phase and phase-repeat
+  draws reuse the cached upscale without re-converting.
 - The app links Homebrew FFmpeg dynamically and is ad-hoc signed;
   it is not notarized. First launch may need right-click → Open.
 
