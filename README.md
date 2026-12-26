@@ -65,6 +65,11 @@ and HDR tone mapping, and are presented at up to 120 fps.
 - On-screen bar: seek, chapters, history, audio/subtitle/speed menus,
   scaler, smoothing, post, HDR/EDR, motion blur, template, stats.
   Right-click the HDR button cycles SDR→HDR expansion.
+- Red button closes the window but the app stays running in the
+  Dock (standard Mac behavior); playback pauses while hidden.
+  Clicking the Dock icon brings the window back and resumes
+  playing from the same spot if it was playing. Quit with Cmd-Q
+  or Dock → Quit.
 
 ## Requirements
 

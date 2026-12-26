@@ -10707,6 +10707,13 @@ let window = NSWindow(contentRect: container.frame,
                       backing: .buffered, defer: false)
 window.title = "RyuMetal"
 window.contentView = container
+// Standard Mac behavior (Ryu, 2026-12-27): red button hides the
+// window, app stays in the Dock, Dock click brings it back; quit
+// is Cmd-Q / Dock Quit only. The window is never actually closed
+// (windowShouldClose orders it out instead) because reviving a
+// truly closed MTKView window left the picture frozen on the
+// remembered frame (two failed attempts same day). Hide/show is
+// the un-minimize path, which the display link survives.
 window.makeKeyAndOrderFront(nil)
 let ui = UIController(renderer: renderer)
 ui.attach(to: container, window: window, subBottom: subBottomConstraint)
@@ -10718,11 +10725,78 @@ NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotif
     renderer.releaseDisplaySleepAssertion(reason: "quit")
     renderer.saveState()
 }
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    // Standard Mac behavior: red button hides the window, app
+    // stays in the Dock, Dock click brings it back. Quit is
+    // Cmd-Q / Dock Quit only. The window never truly closes —
+    // windowShouldClose orders it out — because a closed MTKView
+    // window came back with the picture frozen on the remembered
+    // frame (2026-12-27); hide/show revives like un-minimize.
+    var wasPlayingBeforeHide = false
+    // Top-level lets in main.swift are not in scope inside a type
+    // declared there (compile error 2026-12-27: cannot find
+    // 'window' in scope), so the delegate holds weak refs set at
+    // the creation site below.
+    weak var window: NSWindow?
+    weak var view: PlayerView?
+    weak var renderer: Renderer?
+
+    func applicationShouldTerminateAfterLastWindowClosed(
+        _ sender: NSApplication) -> Bool { false }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hideWindow()
+        return false // hide, never close
+    }
+
+    func hideWindow() {
+        guard let window, let renderer else { return }
+        if window.styleMask.contains(.fullScreen) {
+            // Leave fullscreen first, then hide once it settles.
+            window.toggleFullScreen(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                self?.hideWindow()
+            }
+            return
+        }
+        if let p = renderer.player, !p.isPaused, !p.isEnded {
+            wasPlayingBeforeHide = true
+            p.togglePause() // audio stops while hidden
+        } else {
+            wasPlayingBeforeHide = false
+        }
+        renderer.saveState()
+        window.orderOut(nil)
+    }
+
+    func restoreWindow(_ sender: NSApplication) {
+        guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        sender.activate()
+        // Belt: restart the MTKView display link after orderOut.
+        view?.isPaused = true
+        view?.isPaused = false
+        DispatchQueue.main.async { [weak self] in self?.view?.draw() }
+        if wasPlayingBeforeHide, let p = renderer?.player, p.isPaused, !p.isEnded {
+            p.togglePause() // resume from the same spot
+        }
+        wasPlayingBeforeHide = false
+    }
+
+    // Dock icon click: bring the hidden window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication,
+                                       hasVisibleWindows flag: Bool) -> Bool {
+        if !flag || (window?.isMiniaturized ?? false) { restoreWindow(sender) }
+        return true
+    }
+
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         let url = URL(fileURLWithPath: filename)
-        window.title = "RyuMetal — \(url.lastPathComponent)"
-        renderer.open(url: url)
+        window?.title = "RyuMetal — \(url.lastPathComponent)"
+        wasPlayingBeforeHide = false // new file decides its own state
+        renderer?.open(url: url)
+        restoreWindow(sender) // also un-hides if red-button hidden
         return true
     }
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -10731,7 +10805,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 let appDelegate = AppDelegate()
+appDelegate.window = window
+appDelegate.view = view
+appDelegate.renderer = renderer
 app.delegate = appDelegate
+window.delegate = appDelegate
 if CommandLine.arguments.count > 1 {
     let url = URL(fileURLWithPath: CommandLine.arguments[1])
     window.title = "RyuMetal — \(url.lastPathComponent)"
