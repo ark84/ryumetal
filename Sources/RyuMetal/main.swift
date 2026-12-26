@@ -30,8 +30,8 @@ struct DOVIParams {
     var trimSlope: Float = 1
     var trimOffset: Float = 0
     var trimPower: Float = 1
-    var trimChroma: Float = 1
-    var trimSaturation: Float = 1
+    var trimChroma: Float = 0       // delta, neutral 0 (ETSI decode below)
+    var trimSaturation: Float = 0   // delta, neutral 0
     // Profile 5 polynomial reshaping, per channel: pivots[3][9], coef[3][8][3]
     var reshapeEnabled: Int32 = 0
     var numPivots: [Int32] = [0,0,0]
@@ -111,6 +111,8 @@ struct PlaybackStats {
     var audioSampleRate = 0, audioChannels = 0
     var audioOutputRate = 0 // stereo float32 output rate (native, clamped)
     var queueDepth = 0
+    var queueCap = 0
+    var bufferSeconds: Double = 0 // queued video span (lookahead)
     var decodeMsAvg: Double = 0
 }
 // One cached VT-SR upscale. PTS/generation/dims ride along so a cache
@@ -171,12 +173,18 @@ struct FileState: Codable {
     var animeTemplate: TemplateSettings? = nil
     var hdrTemplate: TemplateSettings? = nil
     var customTemplate: TemplateSettings? = nil
+    // Frame graph opt-in (meaningful on "__global__" only; per-file
+    // entries encode the default and are never read back for this).
+    var graphEnabled: Bool = false
+    // Quality governor opt-out (meaningful on "__global__" only).
+    // Default on: GPU budget 7.5ms at 120Hz, stepwise degrade.
+    var governorEnabled: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case position, duration, volume, speed, smooth, scaler
         case postProfile, post // legacy Bool
         case audioTrack, subtitleTrack, statsEnabled, edrEnabled, sdrExpansion, motionBlur, subtitleDelay, lastPlayed
-        case settingsSaved, templateMode, animeTemplate, hdrTemplate, customTemplate
+        case settingsSaved, templateMode, animeTemplate, hdrTemplate, customTemplate, graphEnabled, governorEnabled
     }
     init(position: Double = 0, duration: Double = 0, volume: Float = 1, speed: Float = 1,
          smooth: String = "off", scaler: String = "temporal", postProfile: String = "anime",
@@ -184,7 +192,8 @@ struct FileState: Codable {
          edrEnabled: Bool = false, sdrExpansion: String = "off",
          motionBlur: String = "off",
          subtitleDelay: Double = 0, lastPlayed: Double? = nil,
-         settingsSaved: Bool = false, templateMode: String = "auto") {
+         settingsSaved: Bool = false, templateMode: String = "auto",
+         graphEnabled: Bool = false, governorEnabled: Bool = true) {
         self.position = position; self.duration = duration; self.volume = volume
         self.speed = speed; self.smooth = smooth; self.scaler = scaler
         self.postProfile = postProfile; self.audioTrack = audioTrack
@@ -193,6 +202,7 @@ struct FileState: Codable {
         self.motionBlur = motionBlur
         self.subtitleDelay = subtitleDelay; self.lastPlayed = lastPlayed
         self.settingsSaved = settingsSaved; self.templateMode = templateMode
+        self.graphEnabled = graphEnabled; self.governorEnabled = governorEnabled
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -220,6 +230,8 @@ struct FileState: Codable {
         animeTemplate = try c.decodeIfPresent(TemplateSettings.self, forKey: .animeTemplate)
         hdrTemplate = try c.decodeIfPresent(TemplateSettings.self, forKey: .hdrTemplate)
         customTemplate = try c.decodeIfPresent(TemplateSettings.self, forKey: .customTemplate)
+        graphEnabled = try c.decodeIfPresent(Bool.self, forKey: .graphEnabled) ?? false
+        governorEnabled = try c.decodeIfPresent(Bool.self, forKey: .governorEnabled) ?? true
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -243,6 +255,8 @@ struct FileState: Codable {
         try c.encodeIfPresent(animeTemplate, forKey: .animeTemplate)
         try c.encodeIfPresent(hdrTemplate, forKey: .hdrTemplate)
         try c.encodeIfPresent(customTemplate, forKey: .customTemplate)
+        try c.encode(graphEnabled, forKey: .graphEnabled)
+        try c.encode(governorEnabled, forKey: .governorEnabled)
     }
 }
 enum StateStore {
@@ -301,6 +315,7 @@ final class Player {
     var pausedSeekGeneration = -1
     var pausedSeekReady = false // preroll done: target frame queued / EOF / cap
     var finished = false
+    var ended = false // EOF reached, no next file: paused at duration (lock)
     var volume: Float = 1.0
     var speed: Float = 1.0
     var audioSwitchRequest: Int? = nil
@@ -379,16 +394,59 @@ final class Player {
 
     // MARK: clock
     func clock() -> Double {
-        if paused { return wallBasePTS }
-        if hasAudio, let base = audioBasePTS,
-           let nodeTime = node.lastRenderTime,
-           let playerTime = node.playerTime(forNodeTime: nodeTime) {
-            return base + Double(playerTime.sampleTime - audioStartSample) / audioOutputRate
+        // Never report past the end once decode hit EOF: the audio
+        // node / wall clock keep running after the last buffer, which
+        // showed e.g. 2:17 / 1:50 when no next file auto-advanced.
+        lock.lock(); let fin = finished, end = ended; lock.unlock()
+        if end, duration > 0 { return duration }
+        let raw: Double
+        if paused {
+            raw = wallBasePTS
+        } else if hasAudio, let base = audioBasePTS,
+                  let nodeTime = node.lastRenderTime,
+                  let playerTime = node.playerTime(forNodeTime: nodeTime) {
+            raw = base + Double(playerTime.sampleTime - audioStartSample) / audioOutputRate
+        } else {
+            raw = wallBasePTS + Date().timeIntervalSince(wallStart) * Double(speed)
         }
-        return wallBasePTS + Date().timeIntervalSince(wallStart) * Double(speed)
+        if fin, duration > 0 { return min(max(0, raw), duration) }
+        return raw
+    }
+
+    /// EOF with no next file: stop at duration and pause (last frame
+    /// stays up). Returns true only on the transition, so the caller
+    /// can show the bar / OSD once instead of every tick.
+    @discardableResult
+    func pauseAtEnd() -> Bool {
+        let now = clock()
+        lock.lock()
+        if ended { lock.unlock(); return false }
+        ended = true
+        paused = true
+        pausedSeekTarget = nil; pausedSeekReady = false
+        lock.broadcast()
+        lock.unlock()
+        wallBasePTS = duration > 0 ? duration : now
+        node.pause()
+        print("RyuMetal EOF: paused at \(wallBasePTS)s (duration \(duration)s, no next file)")
+        fflush(stdout)
+        return true
+    }
+    var isEnded: Bool { lock.lock(); defer { lock.unlock() }; return ended }
+    /// PTS where scheduled audio runs out (unknown-duration EOF guard,
+    /// so a drained video queue doesn't cut the audio tail).
+    var scheduledAudioEnd: Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard hasAudio, let base = audioBasePTS, audioOutputRate > 0 else { return nil }
+        return base + Double(scheduledSamples) / audioOutputRate
     }
 
     func togglePause() {
+        if isEnded {
+            // Play pressed at EOF: restart from the beginning instead
+            // of resuming past the end and re-triggering EOF.
+            seek(to: 0) // clears ended/finished; paused seek prerolls
+        }
         let now = clock() // capture before paused flips clock() to wallBasePTS
         lock.lock()
         paused.toggle()
@@ -407,6 +465,8 @@ final class Player {
 
     func seek(to target: Double) {
         lock.lock()
+        ended = false
+        finished = false // decode thread re-sets at real EOF
         seekGeneration += 1
         seekRequest = max(0, min(duration > 0 ? duration : target, target))
         if paused {
@@ -468,6 +528,17 @@ final class Player {
         let d = subtitleDelay; lock.unlock(); return d
     }
 
+    // Lookahead decode depth: ~2s / 48 frames for SDR <=1920 wide
+    // (24fps anime; 60fps gets 0.8s, still deep), less as frame
+    // bytes grow: 1440p/HDR 24, 4K 12 (~0.5s; P010 4K ~25MB/frame).
+    // Copy-path BGRA frames are RAM-heavy (1080p ~8MB), so cap
+    // those lower. Zero-copy pins VT IOSurfaces (~3MB NV12 1080p).
+    static func lookaheadCap(width: Int, hdr: Bool, zeroCopy: Bool) -> Int {
+        if width > 2560 { return 12 }
+        if hdr || width > 1920 { return 24 }
+        if !zeroCopy && width > 1280 { return 32 }
+        return 48
+    }
     func statsSnapshot() -> PlaybackStats {
         lock.lock(); defer { lock.unlock() }
         var st = PlaybackStats()
@@ -480,6 +551,14 @@ final class Player {
         st.audioSampleRate = statAudioSampleRate; st.audioChannels = statAudioChannels
         st.audioOutputRate = Int(audioOutputRate)
         st.queueDepth = videoQueue.count
+        st.queueCap = Self.lookaheadCap(
+            width: videoQueue.first?.width ?? statWidth,
+            hdr: videoQueue.first?.isHDR ?? isHDR,
+            zeroCopy: videoQueue.first?.isZeroCopy ?? statZeroCopy)
+        if let first = videoQueue.first, let last = videoQueue.last {
+            let frameDur = statFPS > 1 ? 1.0 / statFPS : 1.0 / 24.0
+            st.bufferSeconds = max(0, last.pts - first.pts + frameDur)
+        }
         st.decodeMsAvg = decodeMsAvg
         return st
     }
@@ -828,8 +907,11 @@ final class Player {
     // Dolby Vision RPU per-frame metadata (AV_FRAME_DATA_DOVI_METADATA).
     // Struct layout per libavutil/dovi_meta.h: AVDOVIMetadata holds offsets to
     // header/mapping/color + ext blocks; helpers av_dovi_get_* / av_dovi_find_level.
-    // PQ fields are 12-bit codes (divide 4095); trim fields are 12-bit with
-    // 2048 = 1.0 for slope/power/chroma/saturation, offset centred at 2048.
+    // PQ fields are 12-bit codes (divide 4095). Trim decoding per
+    // ETSI TS 103 572 / ST 2094-10: slope/power = 0.5 + code/4096
+    // (range 0.5...1.5, neutral 1), offset/chroma/saturation =
+    // code/4096 - 0.5 (range -0.5...0.5, neutral 0). The old
+    // code/2048 decode doubled every trim's deviation.
     func extractDOVI(_ frame: UnsafeMutablePointer<AVFrame>) -> DOVIParams {
         var out = DOVIParams()
         guard let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA),
@@ -856,18 +938,18 @@ final class Player {
         // Prefer L8 (extended trim), fall back to L2. Multiple L2/L8 may exist
         // for different targets; av_dovi_find_level returns the first.
         if let l8 = av_dovi_find_level(meta, 8) {
-            out.trimSlope = Float(l8.pointee.l8.trim_slope) / 2048.0
-            out.trimOffset = (Float(l8.pointee.l8.trim_offset) - 2048.0) / 2048.0
-            out.trimPower = Float(l8.pointee.l8.trim_power) / 2048.0
-            out.trimChroma = Float(l8.pointee.l8.trim_chroma_weight) / 2048.0
-            out.trimSaturation = Float(l8.pointee.l8.trim_saturation_gain) / 2048.0
+            out.trimSlope = 0.5 + Float(l8.pointee.l8.trim_slope) / 4096.0
+            out.trimOffset = Float(l8.pointee.l8.trim_offset) / 4096.0 - 0.5
+            out.trimPower = 0.5 + Float(l8.pointee.l8.trim_power) / 4096.0
+            out.trimChroma = Float(l8.pointee.l8.trim_chroma_weight) / 4096.0 - 0.5
+            out.trimSaturation = Float(l8.pointee.l8.trim_saturation_gain) / 4096.0 - 0.5
         } else if let l2 = av_dovi_find_level(meta, 2) {
             out.targetMaxPQ = Float(l2.pointee.l2.target_max_pq) / 4095.0
-            out.trimSlope = Float(l2.pointee.l2.trim_slope) / 2048.0
-            out.trimOffset = (Float(l2.pointee.l2.trim_offset) - 2048.0) / 2048.0
-            out.trimPower = Float(l2.pointee.l2.trim_power) / 2048.0
-            out.trimChroma = Float(l2.pointee.l2.trim_chroma_weight) / 2048.0
-            out.trimSaturation = Float(l2.pointee.l2.trim_saturation_gain) / 2048.0
+            out.trimSlope = 0.5 + Float(l2.pointee.l2.trim_slope) / 4096.0
+            out.trimOffset = Float(l2.pointee.l2.trim_offset) / 4096.0 - 0.5
+            out.trimPower = 0.5 + Float(l2.pointee.l2.trim_power) / 4096.0
+            out.trimChroma = Float(l2.pointee.l2.trim_chroma_weight) / 4096.0 - 0.5
+            out.trimSaturation = Float(l2.pointee.l2.trim_saturation_gain) / 4096.0 - 0.5
         }
         if let l10 = av_dovi_find_level(meta, 10), l10.pointee.l10.target_max_pq > 0 {
             out.targetMaxPQ = Float(l10.pointee.l10.target_max_pq) / 4095.0
@@ -1342,6 +1424,8 @@ final class Player {
         videoQueue.removeAll()
         cues.removeAll()
         audioBasePTS = nil
+        finished = false
+        ended = false
         lock.unlock()
         discardPendingAudio() // pre-seek samples must not leak into new position
         node.stop()
@@ -1414,16 +1498,18 @@ final class Player {
                 wallBasePTS = target; wallStart = Date()
                 continue
             }
-            // Backpressure: 24 frames = ~1s at 24fps, plenty for the
-            // interpolation pair + 2-pair flow lookahead. 60 queued 1080p
-            // BGRA frames pinned ~500MB for no benefit; 24 pins ~200MB.
-            // Far fewer at 4K (frame = ~18MB planar).
-            // Zero-copy frames pin VideoToolbox pool buffers, so keep the
-            // queue shallow (also lower latency); copy frames are RAM only.
-            let queueCap = videoQueue.first?.isZeroCopy == true
-                ? ((videoQueue.first?.width ?? 0) > 2560 ? 6 : 8)
-                : ((videoQueue.first?.width ?? 0) > 2560 ? 12 : 24)
-            let queueFull = videoQueue.count > queueCap
+            // Lookahead backpressure (see lookaheadCap): decode ~2s
+            // ahead SDR so VT interpolation / VT-SR / flow precompute
+            // several pairs ahead and decode spikes never starve the
+            // pair. Audio is scheduled equally far ahead (PCM buffers
+            // ~1.5MB at 2s; seek/track reset stops the node, dropping
+            // them). Paused-seek preroll is unaffected: its decision
+            // path discards intermediates so the queue cannot stall it.
+            let queueCap = Self.lookaheadCap(
+                width: videoQueue.first?.width ?? statWidth,
+                hdr: videoQueue.first?.isHDR ?? isHDR,
+                zeroCopy: videoQueue.first?.isZeroCopy ?? statZeroCopy)
+            let queueFull = videoQueue.count >= queueCap
             lock.unlock()
             if queueFull {
                 flushAudioBatch() // decode stalled: don't hold audio hostage
@@ -1608,6 +1694,223 @@ final class Player {
     }
 }
 
+
+// MARK: - Frame graph (opt-in parallel path, SDR root chain first)
+//
+// One node = one stage of the frame pipeline. Dependencies are named
+// resources: a node consuming "warpOut" runs after the node producing
+// it. cost/quality are relative estimates (0...1) recorded for future
+// scheduling/fusion decisions; ordering today is purely topological.
+// Fusion: a node with fusedInto set has its work already inside the
+// target node's kernel (blur mix inside post), so the executor skips
+// its execute closure entirely instead of encoding a separate pass.
+struct GraphNode {
+    var name: String
+    var inputs: [String]
+    var outputs: [String]
+    var fusableWithNext: Bool
+    var fusedInto: String? // e.g. "post": skip execute, work is in post
+    var cost: Double
+    var quality: Double
+    var execute: (MTLCommandBuffer) -> Bool
+}
+
+// Topological executor + texture pool + per-node GPU timing EMA.
+// Execution model: one command buffer per node on the caller's queue,
+// committed in plan order (same queue = GPU order = commit order, so
+// inter-node dependencies hold without explicit fences). A node
+// returning false does not abort the plan: later nodes guard their
+// own inputs, and the caller decides on old-path fallback from the
+// results / stage state. Fused nodes get no command buffer.
+final class FrameGraph {
+    private let lock = NSLock()
+    private var timingEMA: [String: Double] = [:] // guarded by lock
+    private var lastOrder: [String] = []          // guarded by lock
+    private var lastPlanNames: Set<String> = []   // guarded by lock
+    private var lastCycleFallback = false         // guarded by lock
+    private var lastActive = false                // guarded by lock
+    private var loggedCycleFallback = false       // guarded by lock
+    // Texture pool: free textures by exact size/format, reused across
+    // frames. Only transient graph intermediates live here; cached
+    // per-PTS slots (upscaled/chroma/accum) stay with the Renderer.
+    private struct PoolKey: Hashable {
+        var width: Int; var height: Int; var format: UInt
+    }
+    private var freeTextures: [PoolKey: [MTLTexture]] = [:] // lock
+    private var poolHits = 0, poolMisses = 0                // lock
+
+    // Kahn topological sort, stable by declaration order on ties.
+    // Edges: producer -> consumer per named resource, plus
+    // fusion-target -> fused node. Cycle or duplicate names fall
+    // back to declaration order (flagged, never a hang/crash).
+    static func topologicalOrder(_ nodes: [GraphNode]) -> (ordered: [GraphNode], cycleFallback: Bool) {
+        guard Set(nodes.map(\.name)).count == nodes.count else {
+            return (nodes, true)
+        }
+        var producer: [String: Int] = [:]
+        for (i, node) in nodes.enumerated() {
+            for out in node.outputs where producer[out] == nil {
+                producer[out] = i
+            }
+        }
+        let indexByName = Dictionary(uniqueKeysWithValues:
+            nodes.enumerated().map { ($0.element.name, $0.offset) })
+        var indegree = [Int](repeating: 0, count: nodes.count)
+        var edges = [[Int]](repeating: [], count: nodes.count)
+        var seen = Set<String>()
+        func addEdge(_ from: Int, _ to: Int) {
+            guard from != to, seen.insert("\(from)->\(to)").inserted else { return }
+            edges[from].append(to)
+            indegree[to] += 1
+        }
+        for (j, node) in nodes.enumerated() {
+            for input in node.inputs {
+                if let i = producer[input] { addEdge(i, j) }
+            }
+            if let target = node.fusedInto, let i = indexByName[target] {
+                addEdge(i, j)
+            }
+        }
+        var ready = nodes.indices.filter { indegree[$0] == 0 }
+        var ordered: [GraphNode] = []
+        while !ready.isEmpty {
+            let i = ready.removeFirst()
+            ordered.append(nodes[i])
+            for j in edges[i] {
+                indegree[j] -= 1
+                if indegree[j] == 0 {
+                    let pos = ready.firstIndex(where: { $0 > j }) ?? ready.endIndex
+                    ready.insert(j, at: pos)
+                }
+            }
+        }
+        if ordered.count != nodes.count { return (nodes, true) }
+        return (ordered, false)
+    }
+
+    // Sort and remember the plan (order/stats/fusion targets).
+    func plan(_ nodes: [GraphNode]) -> [GraphNode] {
+        let (ordered, fallback) = Self.topologicalOrder(nodes)
+        lock.lock()
+        lastOrder = ordered.map {
+            $0.fusedInto != nil ? "\($0.name)(fused)" : $0.name
+        }
+        lastPlanNames = Set(nodes.map(\.name))
+        lastCycleFallback = fallback
+        let shouldLog = fallback && !loggedCycleFallback
+        if fallback { loggedCycleFallback = true }
+        lock.unlock()
+        if shouldLog {
+            print("RyuMetal frame graph: cycle/duplicate in plan, declaration-order fallback")
+            fflush(stdout)
+        }
+        return ordered
+    }
+
+    // Whether the most recent draw actually presented via the graph
+    // (vs old-path fallback / HDR / bypass), for the stats line.
+    func noteActive(_ active: Bool) {
+        lock.lock(); lastActive = active; lock.unlock()
+    }
+
+    // Run nodes in the given (planned) order, one command buffer
+    // each. onNodeMs fires from completion handlers with each node's
+    // GPU time; the same value feeds the per-node EMA here.
+    @discardableResult
+    func execute(_ nodes: [GraphNode], queue: MTLCommandQueue,
+                 onNodeMs: @escaping (String, Double) -> Void) -> [String: Bool] {
+        lock.lock(); let planNames = lastPlanNames; lock.unlock()
+        var results: [String: Bool] = [:]
+        for node in nodes {
+            if let target = node.fusedInto, planNames.contains(target) {
+                results[node.name] = true // fused: already in target kernel
+                continue
+            }
+            guard let cmd = queue.makeCommandBuffer() else {
+                results[node.name] = false
+                continue
+            }
+            results[node.name] = node.execute(cmd)
+            let name = node.name
+            cmd.addCompletedHandler { [weak self] buf in
+                let ms = (buf.gpuEndTime - buf.gpuStartTime) * 1000
+                guard ms >= 0, ms < 1000 else { return }
+                if let self {
+                    self.lock.lock()
+                    let prev = self.timingEMA[name] ?? 0
+                    self.timingEMA[name] = prev == 0 ? ms
+                        : prev + (ms - prev) * 0.05
+                    self.lock.unlock()
+                }
+                onNodeMs(name, ms)
+            }
+            cmd.commit()
+        }
+        return results
+    }
+
+    func acquireTexture(device: MTLDevice, width: Int, height: Int,
+                        format: MTLPixelFormat) -> MTLTexture? {
+        let key = PoolKey(width: width, height: height, format: format.rawValue)
+        lock.lock()
+        if var list = freeTextures[key], let tex = list.popLast() {
+            freeTextures[key] = list
+            poolHits += 1
+            lock.unlock()
+            return tex
+        }
+        poolMisses += 1
+        lock.unlock()
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: width, height: height, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        return device.makeTexture(descriptor: desc)
+    }
+
+    // Return a pooled texture for reuse. Call only after every node
+    // reading it has been committed on the queue: reuse next frame is
+    // then ordered after those reads by commit order. Capped per key
+    // so size changes cannot grow the pool without bound.
+    func releaseTexture(_ tex: MTLTexture) {
+        let key = PoolKey(width: tex.width, height: tex.height,
+                          format: tex.pixelFormat.rawValue)
+        lock.lock()
+        // Per-key cap plus a total cap: a resize drag releases a
+        // different output size per draw, none of which will recur.
+        let total = freeTextures.values.reduce(0) { $0 + $1.count }
+        if (freeTextures[key]?.count ?? 0) < 3, total < 6 {
+            freeTextures[key, default: []].append(tex)
+        }
+        lock.unlock()
+    }
+
+    func statsLine(enabled: Bool) -> String {
+        if !enabled { return "Graph: off" }
+        lock.lock()
+        let order = lastOrder, ema = timingEMA, active = lastActive
+        let cycle = lastCycleFallback
+        let hits = poolHits, misses = poolMisses
+        let pooled = freeTextures.values.reduce(0) { $0 + $1.count }
+        lock.unlock()
+        if order.isEmpty {
+            return "Graph: on (no SDR root draw yet) | pool \(hits) hit/\(misses) miss"
+        }
+        let msNames = ema["warp+post"] != nil
+            ? ["scaler", "warp", "warp+post", "blurAccum"]
+            : ["scaler", "warp", "post", "blurAccum"]
+        let ms = msNames
+            .compactMap { name in ema[name].map {
+                "\(name) \(String(format: "%.2f", $0))" } }
+            .joined(separator: " ")
+        return "Graph: on\(active ? "" : " (last draw old path)") "
+            + order.joined(separator: ">")
+            + (cycle ? " [cycle fallback]" : "")
+            + "\nGraph ms: \(ms.isEmpty ? "-" : ms)"
+            + " | pool \(hits) hit/\(misses) miss (\(pooled) pooled)"
+    }
+}
+
 // MARK: - Renderer (MetalFX + post, from RyuMetal v0.1)
 final class Renderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
@@ -1663,12 +1966,150 @@ final class Renderer: NSObject, MTKViewDelegate {
     var adaptiveHighSince: Double? = nil // monotonic time GPU EMA first >9ms
     var adaptiveLowSince: Double? = nil  // monotonic time GPU EMA first <7ms
     var effectiveScalerMode: ScalerMode {
-        (adaptiveSpatialActive && scalerMode == .temporal && smoothMode != .off)
+        // Governor stage 3 (or legacy adaptive) : Temporal -> Spatial.
+        // User preference in scalerMode is never rewritten.
+        (scalerMode == .temporal
+            && ((adaptiveSpatialActive && smoothMode != .off)
+                || (governorEnabled && governorLevel >= 3)))
             ? .spatial : scalerMode
+    }
+    // Quality governor: GPU budget 7.5ms at 120Hz (90% of vsync,
+    // scaled with refresh, capped 15ms). Sustained EMA over budget
+    // degrades one stage at a time, cheapest quality loss first:
+    //   1 motion blur off (saves the accum pass; a step down in
+    //     alpha would save nothing, the pass cost is fixed)
+    //   2 post sharpen+deband off (kernels skip neighbour taps;
+    //     sharpen amount alone would also save nothing)
+    //   3 scaler Temporal -> Spatial
+    // Restore is the reverse, one stage per sustained-headroom
+    // window. Hysteresis: degrade >budget for 1.5s, restore
+    // <budget-1.5ms for 5s, 2s cooldown after any change, so a
+    // scene hovering at the budget cannot flap. No-op stages
+    // (blur already off, Clean/Off post, Spatial/VT-SR/bypass
+    // scaler) are skipped in the same transition. Supersedes the
+    // adaptive scaler while enabled (that stays as the fallback
+    // when the governor is toggled off). Persisted globally.
+    var governorEnabled = true
+    var governorDirty = false
+    var governorLevel = 0 // 0 full ... 3 max degrade
+    var governorHighSince: Double? = nil
+    var governorLowSince: Double? = nil
+    var governorCooldownUntil: Double = 0
+    var governorBudgetMs: Double {
+        refreshInterval > 0
+            ? min(15, max(4, refreshInterval * 900)) : 7.5
+    }
+    var governorButtonTitle: String {
+        if !governorEnabled { return "Gov" }
+        return governorLevel > 0 ? "Gov:L\(governorLevel)" : "Gov\u{2713}"
+    }
+    var effectiveMotionBlur: MotionBlurMode {
+        (governorEnabled && governorLevel >= 1) ? .off : motionBlur
+    }
+    // Post params with governor stage 2 applied. Only the three
+    // uniform-building sites use this; chroma/grain eligibility
+    // keeps reading postProfile.params (unchanged by governor).
+    var effectivePostParams: (sharpen: Float, deband: Float, sigmoid: Float,
+                              grain: Float, dither: Float, chroma: Float) {
+        var pp = postProfile.params
+        if governorEnabled && governorLevel >= 2 {
+            pp.sharpen = 0; pp.deband = 0
+        }
+        return pp
+    }
+    func governorStageApplicable(_ level: Int) -> Bool {
+        switch level {
+        case 1: return motionBlur != .off
+        case 2: return postProfile.params.sharpen > 0
+                    || postProfile.params.deband > 0
+        case 3: return scalerMode == .temporal && !scalerBypass
+        default: return false
+        }
+    }
+    func governorStageName(_ level: Int) -> String {
+        switch level {
+        case 1: return "Motion Blur off"
+        case 2: return "Post sharpen/deband off"
+        case 3: return "Scaler Spatial"
+        default: return "Full quality"
+        }
+    }
+    func resetGovernor() {
+        governorLevel = 0
+        governorHighSince = nil; governorLowSince = nil
+        governorCooldownUntil = 0
+    }
+    // Per draw, after scalerBypass is known (stage 3 applicability).
+    func updateGovernor(now: Double) {
+        guard governorEnabled, staticFrame == nil,
+              let player, !player.isPaused else {
+            governorHighSince = nil; governorLowSince = nil
+            return
+        }
+        gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
+        guard gpuAvg > 0 else { return } // no samples yet, not headroom
+        let budget = governorBudgetMs
+        if gpuAvg > budget {
+            governorLowSince = nil
+            if governorHighSince == nil { governorHighSince = now }
+            guard now - governorHighSince! >= 1.5,
+                  now >= governorCooldownUntil else { return }
+            var next = governorLevel + 1
+            while next <= 3 && !governorStageApplicable(next) { next += 1 }
+            governorHighSince = nil
+            guard next <= 3 else { return } // already max useful degrade
+            governorLevel = next
+            governorCooldownUntil = now + 2
+            if next == 3 { needsTemporalReset = true }
+            accumValid = false
+            print(String(format: "RyuMetal governor: L%d %@ (GPU EMA %.2fms > budget %.2fms)",
+                         next, governorStageName(next), gpuAvg, budget))
+            fflush(stdout)
+            onOSD?(String(format: "Governor L%d: %@ (GPU %.1fms)",
+                          next, governorStageName(next), gpuAvg))
+        } else if gpuAvg < budget - 1.5 {
+            governorHighSince = nil
+            guard governorLevel > 0 else { governorLowSince = nil; return }
+            if governorLowSince == nil { governorLowSince = now }
+            guard now - governorLowSince! >= 5,
+                  now >= governorCooldownUntil else { return }
+            var next = governorLevel - 1
+            // Restoring a no-op stage changes nothing; keep going
+            // until a stage that was actually degraded is restored.
+            while next > 0 && !governorStageApplicable(next + 1) { next -= 1 }
+            governorLevel = next
+            governorLowSince = nil
+            governorCooldownUntil = now + 2
+            if next < 3 { needsTemporalReset = true }
+            accumValid = false
+            print(String(format: "RyuMetal governor: restore L%d (GPU EMA %.2fms < %.2fms)",
+                         next, gpuAvg, budget - 1.5))
+            fflush(stdout)
+            onOSD?(next == 0 ? "Governor: Full quality restored"
+                             : "Governor L\(next): \(governorStageName(next))")
+        } else {
+            // Hysteresis band: neither degrade nor restore counts.
+            governorHighSince = nil; governorLowSince = nil
+        }
+    }
+    func toggleGovernor() -> String {
+        governorEnabled.toggle()
+        governorDirty = true
+        resetGovernor()
+        accumValid = false
+        cachedFrameTexture = nil; cachedFrameKey = nil
+        cacheCandidateKey = nil; cacheCandidateCount = 0
+        saveState()
+        print("RyuMetal governor -> \(governorEnabled ? "on" : "off")")
+        fflush(stdout)
+        return governorEnabled
+            ? String(format: "Governor: On (budget %.1fms)", governorBudgetMs)
+            : "Governor: Off (full quality)"
     }
     var scalerButtonTitle: String {
         if scalerBypass || forceScalerBypass { return "Byp" }
-        if adaptiveSpatialActive && effectiveScalerMode == .spatial { return "Spat*" }
+        if (adaptiveSpatialActive || (governorEnabled && governorLevel >= 3))
+            && effectiveScalerMode == .spatial { return "Spat*" }
         if scalerMode == .vtsr && !vtSRFallbackReason.isEmpty { return "VT-SR*" }
         switch effectiveScalerMode {
         case .temporal: return "Temp"
@@ -1680,6 +2121,16 @@ final class Renderer: NSObject, MTKViewDelegate {
     // transitions; Smooth-Off restore is silent here because the Smooth
     // toggle already shows its own OSD.
     func updateAdaptiveScaler(now: Double) {
+        if governorEnabled {
+            // Governor owns degrade/restore (incl. Temporal->Spatial
+            // at stage 3); adaptive would double-OSD the same move.
+            if adaptiveSpatialActive {
+                adaptiveSpatialActive = false
+                needsTemporalReset = true
+            }
+            adaptiveHighSince = nil; adaptiveLowSince = nil
+            return
+        }
         if smoothMode == .off {
             if adaptiveSpatialActive {
                 adaptiveSpatialActive = false
@@ -1756,6 +2207,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     var scalerInW = 0, scalerInH = 0, scalerOutW = 0, scalerOutH = 0
     var scalerTextureFormat: MTLPixelFormat = .bgra8Unorm // bgra8 SDR / rgba16Float EDR HDR
     var postPipeline: MTLComputePipelineState?
+    var warpPostPipeline: MTLComputePipelineState? // graph: warp fused into post
     var player: Player?
     var displaySleepAssertionID: IOPMAssertionID = 0 // 0 = not held
     var srcTexture: MTLTexture?
@@ -1793,6 +2245,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     var screenshotRequested = false
     // Playback statistics overlay state/counters
     var statsEnabled = false
+    // Frame graph parallel path (opt-in, default off = old path
+    // exactly). Persisted globally in state.json "__global__" only,
+    // not template-covered: toggling never switches template mode.
+    var graphEnabled = false
+    var graphDirty = false // toggled, needs save even with no file open
+    let frameGraph = FrameGraph()
+    var graphButtonTitle: String { graphEnabled ? "Graph\u{2713}" : "Graph" }
     // EDR HDR output: user preference (persisted per file + global
     // default) vs the surface actually configured. Active only when
     // the screen reports EDR headroom > 1 (TV in HDR mode / XDR);
@@ -1915,6 +2374,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         globalSDRExpansionDefault = sdrExpansion
         globalMotionBlurDefault = motionBlur
         // Invalidate everything the individual toggles would.
+        resetGovernor()
         adaptiveSpatialActive = false
         adaptiveHighSince = nil; adaptiveLowSince = nil
         needsTemporalReset = true
@@ -2141,6 +2601,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     var scalerEncodeIndex = 0 // jitter advances per real frame encoded, not per vsync
     var rootPathActive = false // last draw used cached-upscale + output warp
     var loggedRootPath = false
+    var loggedWarpPost = false
     var fusedInterpChromaPipeline: MTLComputePipelineState? // interp warp/blend + chroma, one pass (shared-memory tile)
     var loggedFusedInterpChroma = false
     var pairCut = false
@@ -2168,6 +2629,30 @@ final class Renderer: NSObject, MTKViewDelegate {
     let genLock = NSLock()
     var genCache: [String: [CVPixelBuffer]] = [:]
     var genComputingKeys: Set<String> = []
+    var genEpoch = 0 // bumped on seek/open: queued lookahead work is stale
+    func genKey(_ a: VideoFrame, _ b: VideoFrame) -> String {
+        "\(smoothMode.persistenceName):\(a.generation):\(flowKey((a.pts, b.pts)))"
+    }
+    // Oldest-PTS eviction (genLock held). The old removeAll() past
+    // the cap wiped every precomputed pair at once -- with deeper
+    // lookahead that would guarantee periodic Blend fallbacks.
+    func pruneGenCacheLocked(limit: Int) {
+        while genCache.count > limit {
+            let oldest = genCache.keys.min { x, y in
+                func pts(_ k: String) -> Double {
+                    // mode:generation:ptsA-ptsB
+                    let parts = k.split(separator: ":")
+                    guard parts.count == 3,
+                          let a = parts[2].split(separator: "-").first
+                    else { return 0 }
+                    return Double(a) ?? 0
+                }
+                return pts(x) < pts(y)
+            }
+            guard let oldest else { break }
+            genCache.removeValue(forKey: oldest)
+        }
+    }
     var genFailedModes: Set<String> = [] // log/fallback once per mode+reason class
     var vtProcessor: Any? = nil // VTFrameProcessor (macOS 26), Any for availability
     var vtSessionSize: (Int, Int)? = nil
@@ -2257,6 +2742,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         animeTemplate = globalState?.animeTemplate ?? .animeDefault
         hdrTemplate = globalState?.hdrTemplate ?? .hdrDefault
         customTemplate = globalState?.customTemplate
+        graphEnabled = globalState?.graphEnabled ?? false
+        governorEnabled = globalState?.governorEnabled ?? true
         var cache: CVMetalTextureCache?
         if CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess {
             textureCache = cache
@@ -2269,6 +2756,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         makeInterpPipeline()
         makeFusedInterpChromaPipeline()
         makeOutputInterpPipeline()
+        makeWarpPostPipeline()
         makeHDRPipeline()
         makeSDRPlanarPipeline()
         makeFinalEffectsPipeline()
@@ -2285,6 +2773,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         let scalerName: String
         if scalerBypass {
             scalerName = "Bypass (native)"
+        } else if governorEnabled && governorLevel >= 3
+                    && effectiveScalerMode == .spatial {
+            scalerName = "Spatial (governor)"
         } else if adaptiveSpatialActive && effectiveScalerMode == .spatial {
             scalerName = "Spatial (adaptive)"
         } else if scalerMode == .vtsr && staticFrame == nil {
@@ -2320,8 +2811,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         thumbLock.lock(); let thumbReady = thumbImages.count
         let thumbTotal = thumbSlotCount; thumbLock.unlock()
-        outputLine += "\nEffects: MotionBlur \(motionBlur.label)  Thumbs \(thumbReady)/\(thumbTotal)"
+        outputLine += "\nEffects: MotionBlur \(effectiveMotionBlur.label)\(governorEnabled && governorLevel >= 1 && motionBlur != .off ? " (governor, pref \(motionBlur.label))" : "")  Thumbs \(thumbReady)/\(thumbTotal)"
+        gpuStatsLock.lock(); let govGPU = gpuMsAvg; gpuStatsLock.unlock()
+        outputLine += governorEnabled
+            ? String(format: "\nGovernor: On L%d/3 budget %.1fms GPU %.2fms%@",
+                     governorLevel, governorBudgetMs, govGPU,
+                     governorLevel > 0 ? " (\(governorStageName(governorLevel)))" : "")
+            : "\nGovernor: Off"
         outputLine += "\nTemplate: \(templateMode.label)\(appliedTemplateName.isEmpty ? "" : " -> \(appliedTemplateName)")\(templatePending ? " (pending)" : "")"
+        outputLine += "\n" + frameGraph.statsLine(enabled: graphEnabled)
         var lines: [String] = ["File: \(file)"]
         if let player {
             let st = player.statsSnapshot()
@@ -2330,7 +2828,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             lines.append("Video: \(st.videoCodec) \(st.width)x\(st.height) \(fps) \(br)")
             lines.append("Decoder: \(st.hardwareDecode ? "VideoToolbox (hw\(st.zeroCopy ? ", zero-copy" : ", copy"))" : "Software")")
             lines.append(String(format: "Display: %.1f Hz  Draw: %.1f fps", refresh, drawFPS))
-            lines.append("Frames: dropped \(droppedFrames)  late \(lateFrames)  queue \(st.queueDepth)")
+            lines.append(String(format: "Frames: dropped %d  late %d  queue %d/%d  buffer %.2fs",
+                                droppedFrames, lateFrames,
+                                st.queueDepth, st.queueCap, st.bufferSeconds))
             if let c = curFrame {
                 lines.append(String(format: "A/V offset: %+.0f ms (video-audio)",
                                     (c.pts - player.clock()) * 1000))
@@ -2358,7 +2858,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     : player.isHLG ? "HLG" : "HDR10"
                 var hdr = String(format: "HDR: %@  peak %.0f nits", kind, Double(smoothedPeak))
                 if let dovi = curFrame?.dovi, dovi.hasRPU {
-                    hdr += String(format: "  trim s %.2f o %+.2f p %.2f sat %.2f",
+                    hdr += String(format: "  trim s %.2f o %+.2f p %.2f sat %+.2f",
                                   Double(smoothedTrim.slope), Double(smoothedTrim.offset),
                                   Double(smoothedTrim.power), Double(dovi.trimSaturation))
                 }
@@ -2374,7 +2874,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             lines.append("Subs: \(st.subtitleLabel)")
             gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
             lines.append(String(format: "GPU: %.2f ms  Decode CPU: %.2f ms", gpuAvg, st.decodeMsAvg))
-            lines.append(gpuPassesLine())
+            if !graphEnabled { lines.append(gpuPassesLine()) }
         } else {
             lines.append("Video: image \(inW)x\(inH)")
             lines.append(String(format: "Display: %.1f Hz  Draw: %.1f fps", refresh, drawFPS))
@@ -2383,7 +2883,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             lines.append(outputLine)
             gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
             lines.append(String(format: "GPU: %.2f ms", gpuAvg))
-            lines.append(gpuPassesLine())
+            if !graphEnabled { lines.append(gpuPassesLine()) }
         }
         return lines.joined(separator: "\n")
     }
@@ -2406,6 +2906,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if scalerMode == .vtsr, scalerOutW > 0, scalerOutH > 0 {
             maybeComputeVTSR(outW: scalerOutW, outH: scalerOutH)
         }
+        resetGovernor()
         print("RyuMetal scaler manual -> \(scalerMode.label) (adaptive overridden for session)")
         fflush(stdout)
         markManualOverride()
@@ -2414,6 +2915,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     func cyclePostProfile() -> String {
         postProfile = postProfile.next
+        resetGovernor()
         markManualOverride()
         saveState()
         print("RyuMetal post -> \(postProfile.rawValue)"); fflush(stdout)
@@ -2498,8 +3000,22 @@ final class Renderer: NSObject, MTKViewDelegate {
                       sdrExpansion.label,
                       sdrExpansion.peak(headroom: edrHeadroom))
     }
+    func toggleGraph() -> String {
+        graphEnabled.toggle()
+        graphDirty = true
+        // Re-render the next draw through the newly chosen path even
+        // if paused/static (final-frame cache would blit the old one).
+        cachedFrameTexture = nil; cachedFrameKey = nil
+        cacheCandidateKey = nil; cacheCandidateCount = 0
+        saveState()
+        print("RyuMetal frame graph -> \(graphEnabled ? "on" : "off")")
+        fflush(stdout)
+        return graphEnabled ? "Frame Graph: On (SDR root chain)"
+                            : "Frame Graph: Off"
+    }
     func cycleMotionBlur() -> String {
         motionBlur = motionBlur.next
+        resetGovernor()
         globalMotionBlurDefault = motionBlur
         accumValid = false
         cachedFrameTexture = nil; cachedFrameKey = nil
@@ -2881,6 +3397,162 @@ final class Renderer: NSObject, MTKViewDelegate {
             fflush(stdout)
         }
     }
+
+    // Graph-path warp+post fusion: output-space warp (flow/alpha/
+    // occlusion, identical math to interpOut) computed into an 18x18
+    // threadgroup tile, then the full post chain (deband/sharpen/
+    // sigmoid/dither/grain/EDR-expand/blur-mix, identical to post)
+    // reads centre+neighbours from the tile. Eliminates the 4K
+    // warpTexture write + post's 5 reads of it every vsync; tile
+    // halo means neighbours are warped once, not 5x. SDR root chain
+    // only (graph candidate); old path keeps interpOut + post.
+    func makeWarpPostPipeline() {
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct WarpPostUniforms { int2 offset; int2 outSize;
+            float sharpenAmt; float debandAmt; float sigmoidAmt;
+            float grainAmt; float ditherAmt; float seed; float edrMode;
+            float expandPeak; float blurAlpha; float pad;
+            float alpha; int useFlow; float scaleX; float scaleY; };
+        static float4 sampleBilinearWP(texture2d<float, access::read> tex, float2 pos) {
+            float2 maxPos = float2(tex.get_width() - 1, tex.get_height() - 1);
+            pos = clamp(pos, float2(0.0), maxPos);
+            uint2 p0 = uint2(pos);
+            uint2 p1 = min(p0 + 1, uint2(maxPos));
+            float2 f = pos - float2(p0);
+            return mix(mix(tex.read(uint2(p0.x,p0.y)), tex.read(uint2(p1.x,p0.y)), f.x),
+                       mix(tex.read(uint2(p0.x,p1.y)), tex.read(uint2(p1.x,p1.y)), f.x), f.y);
+        }
+        static float4 warpSample(texture2d<float, access::read> prevTex,
+                                 texture2d<float, access::read> nextTex,
+                                 texture2d<float, access::read> flowTex,
+                                 constant WarpPostUniforms &u, uint2 gid) {
+            if (u.useFlow == 0) {
+                return mix(prevTex.read(gid), nextTex.read(gid), u.alpha);
+            }
+            float2 pos = float2(gid);
+            float2 srcPos = (pos + 0.5) / float2(u.scaleX, u.scaleY) - 0.5;
+            float2 fpos = (srcPos + 0.5) / 4.0 - 0.5;
+            float2 fmax = float2(flowTex.get_width() - 1, flowTex.get_height() - 1);
+            fpos = clamp(fpos, float2(0.0), fmax);
+            uint2 fp0 = uint2(fpos);
+            uint2 fp1 = min(fp0 + 1, uint2(fmax));
+            float2 ff = fpos - float2(fp0);
+            float2 fa = flowTex.read(uint2(fp0.x, fp0.y)).rg;
+            float2 fb = flowTex.read(uint2(fp1.x, fp0.y)).rg;
+            float2 fc = flowTex.read(uint2(fp0.x, fp1.y)).rg;
+            float2 fd = flowTex.read(uint2(fp1.x, fp1.y)).rg;
+            float2 flow = mix(mix(fa, fb, ff.x), mix(fc, fd, ff.x), ff.y)
+                        * 4.0 * -1.0 * float2(u.scaleX, u.scaleY);
+            float mag = length(flow);
+            float clampMag = 96.0 * max(u.scaleX, u.scaleY);
+            if (mag > clampMag) flow *= clampMag / mag;
+            float4 a = sampleBilinearWP(prevTex, pos - u.alpha * flow);
+            float4 b = sampleBilinearWP(nextTex, pos + (1.0 - u.alpha) * flow);
+            float4 warped = mix(a, b, u.alpha);
+            float diff = max(max(abs(a.r - b.r), abs(a.g - b.g)), abs(a.b - b.b));
+            float occ = smoothstep(0.07, 0.30, diff);
+            occ = max(occ, smoothstep(36.0 * u.scaleX, 96.0 * u.scaleX, mag) * 0.65);
+            float4 blend = mix(prevTex.read(gid), nextTex.read(gid), u.alpha);
+            return mix(blend, warped, 1.0 - occ);
+        }
+        kernel void postWarp(texture2d<float, access::read> prevTex [[texture(0)]],
+                             texture2d<float, access::read> nextTex [[texture(1)]],
+                             texture2d<float, access::read> flowTex [[texture(2)]],
+                             texture2d<float, access::write> outTex [[texture(3)]],
+                             texture2d<float, access::read> blurPrev [[texture(4)]],
+                             constant WarpPostUniforms &u [[buffer(0)]],
+                             uint2 groupPos [[threadgroup_position_in_grid]],
+                             uint2 localPos [[thread_position_in_threadgroup]]) {
+            threadgroup float4 tile[18 * 18];
+            int2 tileOrigin = int2(groupPos) * 16 - 1;
+            uint tid = localPos.y * 16 + localPos.x;
+            int2 maxCoord = int2(prevTex.get_width() - 1, prevTex.get_height() - 1);
+            for (uint i = tid; i < 18 * 18; i += 256) {
+                int2 coord = tileOrigin + int2(int(i % 18), int(i / 18));
+                uint2 g = uint2(clamp(coord, int2(0), maxCoord));
+                tile[i] = warpSample(prevTex, nextTex, flowTex, u, g);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint2 gid = groupPos * 16 + localPos;
+            if (int(gid.x) >= u.outSize.x || int(gid.y) >= u.outSize.y) return;
+            uint cx = localPos.x + 1, cy = localPos.y + 1;
+            float4 c = tile[cy * 18 + cx];
+            bool edrLinear = u.edrMode > 1.5;
+            float3 rgb = c.rgb;
+            if (u.debandAmt > 0.001 || u.sharpenAmt > 0.001) {
+                float4 avg = (tile[cy * 18 + cx + 1] + tile[cy * 18 + cx - 1]
+                            + tile[(cy + 1) * 18 + cx] + tile[(cy - 1) * 18 + cx]) * 0.25;
+                float edge = edrLinear
+                    ? length(sqrt(max(c.rgb, 0.0)) - sqrt(max(avg.rgb, 0.0)))
+                    : length(c.rgb - avg.rgb);
+                float3 debanded = u.debandAmt > 0.001
+                    ? mix(c.rgb, mix(avg.rgb, c.rgb, smoothstep(0.0, 0.03, edge)), u.debandAmt)
+                    : c.rgb;
+                float sharpAmt = u.sharpenAmt * (1.0 - smoothstep(0.05, 0.25, edge));
+                rgb = debanded + (debanded - avg.rgb) * sharpAmt;
+            }
+            if (u.sigmoidAmt > 0.001) {
+                float3 cl = clamp(rgb, 0.0, 1.0);
+                float3 sig = cl * cl * (3.0 - 2.0 * cl);
+                float3 amt = u.sigmoidAmt * (1.0 - smoothstep(0.9, 1.1, rgb));
+                rgb = mix(rgb, sig, amt);
+            }
+            float3 out = rgb;
+            if (!edrLinear && u.ditherAmt > 0.001) {
+                uint h = gid.x * 374761393u + gid.y * 668265263u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                out += (float(h >> 8) * (1.0 / 16777216.0) - 0.5) / 255.0 * u.ditherAmt;
+            }
+            if (u.grainAmt > 0.0001) {
+                uint h = gid.x * 374761393u + gid.y * 668265263u
+                       + uint(u.seed) * 2246822519u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                float gScale = edrLinear
+                    ? clamp(2.0 * sqrt(max(dot(out, float3(0.2126, 0.7152, 0.0722)), 0.0)), 0.15, 2.0)
+                    : 1.0;
+                out += (float(h >> 8) * (1.0 / 16777216.0) - 0.5) * 2.0 * u.grainAmt * gScale;
+            }
+            if (u.edrMode > 0.5 && !edrLinear) {
+                out = pow(max(out, 0.0), float3(2.2));
+                if (u.expandPeak > 1.01) {
+                    float y = dot(out, float3(0.2126, 0.7152, 0.0722));
+                    float t = smoothstep(0.45, 1.0, y);
+                    float mx = max(out.r, max(out.g, out.b));
+                    float mn = min(out.r, min(out.g, out.b));
+                    float sat = mx > 0.001 ? (mx - mn) / mx : 0.0;
+                    float satGuard = 1.0 - 0.5 * smoothstep(0.5, 0.9, sat);
+                    float gain = 1.0 + (u.expandPeak - 1.0) * t * t * satGuard;
+                    out *= gain;
+                    float cap = u.expandPeak;
+                    float omx = max(out.r, max(out.g, out.b));
+                    if (omx > cap) {
+                        float over = omx / cap;
+                        out *= (1.0 + (over - 1.0) * 0.25) / over;
+                    }
+                }
+            }
+            if (u.blurAlpha > 0.001) {
+                float2 hp = (float2(gid) + 0.5)
+                    * float2(blurPrev.get_width(), blurPrev.get_height())
+                    / float2(max(u.outSize, int2(1))) - 0.5;
+                out = mix(out, sampleBilinearWP(blurPrev, hp).rgb, u.blurAlpha);
+            }
+            uint2 dst = uint2(int2(gid) + u.offset);
+            if (dst.x < outTex.get_width() && dst.y < outTex.get_height())
+                outTex.write(float4(out, 1.0), dst);
+        }
+        """
+        if let lib = try? device.makeLibrary(source: src, options: nil),
+           let fn = lib.makeFunction(name: "postWarp") {
+            warpPostPipeline = try? device.makeComputePipelineState(function: fn)
+        }
+        if warpPostPipeline == nil {
+            print("RyuMetal warp+post fused pipeline unavailable; graph uses warpTexture pass")
+            fflush(stdout)
+        }
+    }
     func makeBGRAtexture(width: Int, height: Int) -> MTLTexture? {
         makeTexture(format: .bgra8Unorm, width: width, height: height)
     }
@@ -3024,7 +3696,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func vtSRFailKey(_ f: VideoFrame, _ outW: Int, _ outH: Int) -> String {
         "\(f.width)x\(f.height)->\(outW)x\(outH)|hdr=\(f.isHDR)"
     }
-    // Queue NE upscales for cur + next + 4 upcoming real frames.
+    // Queue NE upscales for cur + next + up to 10 upcoming frames.
     // Called from draw (knows output size) and the scaler toggle.
     // SDR only: VT-SR formats are 8-bit-class (420v in practice, like
     // VT interpolation), so HDR keeps the Temporal path untouched.
@@ -3038,9 +3710,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let n = nextFrameData, !n.isHDR,
            n.width == c.width, n.height == c.height,
            n.generation == c.generation { frames.append(n) }
-        // peekFrames includes the next frame (queue head), hence 6:
-        // cur + next + 4 upcoming after dedupe by PTS.
-        if let upcoming = player?.peekFrames(6) {
+        // peekFrames includes the next frame (queue head), hence 12:
+        // cur + next + 10 upcoming after dedupe by PTS (lookahead).
+        if let upcoming = player?.peekFrames(12) {
             for f in upcoming where !f.isHDR && f.width == c.width
                 && f.height == c.height && f.generation == c.generation {
                 frames.append(f)
@@ -3049,7 +3721,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var seen = Set<Double>()
         frames = frames.filter { seen.insert($0.pts).inserted }
             .sorted { $0.pts < $1.pts }
-        if frames.count > 6 { frames = Array(frames.prefix(6)) }
+        if frames.count > 12 { frames = Array(frames.prefix(12)) }
         vtSRLock.lock()
         vtSRCurrentPTS = c.pts
         vtSRCurrentGeneration = c.generation
@@ -3065,7 +3737,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             let skip = vtSRCache[key] != nil
                 || vtSRComputingKeys.contains(key)
                 || vtSRFailedKeys.contains(vtSRFailKey(f, outW, outH))
-                || vtSRComputingKeys.count >= 8 // lookahead + slack, no stale backlog
+                || vtSRComputingKeys.count >= 12 // lookahead + slack, no stale backlog
             if !skip { vtSRComputingKeys.insert(key) }
             vtSRLock.unlock()
             if skip { continue }
@@ -3095,7 +3767,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     // has passed (keep the hold-nearest window). The
                     // old code removeAll()'d past 8 entries, wiping
                     // the whole cache every few frames -- the flicker.
-                    while self.vtSRCache.count > 16,
+                    while self.vtSRCache.count > 24,
                           !self.vtSRCacheOrder.isEmpty {
                         let horizon = self.vtSRCurrentPTS
                             - 2.05 * self.vtSRFrameInterval
@@ -3532,7 +4204,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         flowReadyPair = nil
         if let c = curFrame, let n = nextFrameData {
             pairCut = frameDiff(c, n) > 34 // live-action cuts: was 45 on blue-only diff
-            if pairCut { print("RyuMetal smooth: scene cut, snapping"); fflush(stdout) }
         }
         // Generated first: maybeComputeFlow checks genCache/
         // genComputingKeys to decide if Flow fallback is needed at all.
@@ -3564,18 +4235,28 @@ final class Renderer: NSObject, MTKViewDelegate {
             genLock.unlock()
             if !hardFailed && !rifeFailed && genPathAvailable { return }
         }
-        // Current pair + 1 pair ahead. Two pairs ahead queued 3 back-to-back
-        // ~22ms Vision jobs whose burst contended with rendering; one pair
-        // ahead still lands flow before its pair starts (22ms < 41.7ms).
-        var pairs: [(VideoFrame, VideoFrame)] = [(c, n)]
-        if let upcoming = player?.peekFrames(2), upcoming.count >= 2 {
-            pairs.append((upcoming[0], upcoming[1]))
+        // Current pair + up to 3 pairs ahead (lookahead queue).
+        // Vision jobs are ~15-22ms on .default QoS; the computing
+        // cap keeps the burst bounded while flow lands well before
+        // its pair starts.
+        var chain: [VideoFrame] = [c, n]
+        if let upcoming = player?.peekFrames(5) {
+            for f in upcoming where f.generation == c.generation
+                && f.width == c.width && f.height == c.height
+                && !f.isHDR && f.pts > chain.last!.pts {
+                chain.append(f)
+            }
+        }
+        var pairs: [(VideoFrame, VideoFrame)] = []
+        for i in 0..<(chain.count - 1) where pairs.count < 4 {
+            pairs.append((chain[i], chain[i + 1]))
         }
         for (a, b) in pairs {
             let pair = (a.pts, b.pts)
             let key = flowKey(pair)
             flowLock.lock()
             let skip = flowCache[key] != nil || flowComputingKeys.contains(key)
+                || flowComputingKeys.count >= 4
             if !skip { flowComputingKeys.insert(key) }
             flowLock.unlock()
             if skip { continue }
@@ -4413,7 +5094,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Cached VT/RIFE buffers for the current pair, nearest phase.
     func generatedPhaseBuffer(_ c: VideoFrame, _ n: VideoFrame,
                               alpha: Float) -> [CVPixelBuffer]? {
-        let key = "\(smoothMode.persistenceName):\(flowKey((c.pts, n.pts)))"
+        let key = genKey(c, n)
         genLock.lock()
         let buffers = genCache[key]
         genLock.unlock()
@@ -4627,23 +5308,42 @@ final class Renderer: NSObject, MTKViewDelegate {
             genLock.unlock()
             if hardFailed { return }
         }
-        var pairs: [(VideoFrame, VideoFrame)] = [(c, n)]
-        if let upcoming = player?.peekFrames(2), upcoming.count >= 2 {
-            pairs.append((upcoming[0], upcoming[1]))
+        // Lookahead: with ~2s decoded ahead, precompute up to 6
+        // pairs SDR (~250ms at 24fps, NE jitter absorbed) / 3 pairs
+        // wide-or-HDR (VT there may run slower than realtime; stale
+        // backlog helps nobody, Blend covers while behind).
+        let wide = c.width > 2560 || c.isHDR
+        let maxPairs = wide ? 3 : 6
+        var chain: [VideoFrame] = [c, n]
+        if let upcoming = player?.peekFrames(maxPairs + 1) {
+            for f in upcoming where f.generation == c.generation
+                && f.width == c.width && f.height == c.height
+                && f.isHDR == c.isHDR && f.pts > chain.last!.pts {
+                chain.append(f)
+            }
         }
+        var pairs: [(VideoFrame, VideoFrame)] = []
+        for i in 0..<(chain.count - 1) where pairs.count < maxPairs {
+            pairs.append((chain[i], chain[i + 1]))
+        }
+        genLock.lock(); let epoch = genEpoch; genLock.unlock()
         for (a, b) in pairs {
-            let key = "\(smoothMode.persistenceName):\(flowKey((a.pts, b.pts)))"
+            let key = genKey(a, b)
             genLock.lock()
-            // VT at 4K may run slower than realtime: never let stale
-            // pairs backlog on genQueue (Blend covers while behind).
             let skip = genCache[key] != nil || genComputingKeys.contains(key)
-                || genComputingKeys.count >= 3
+                || genComputingKeys.count >= maxPairs
             if !skip { genComputingKeys.insert(key) }
             genLock.unlock()
             if skip { continue }
             let mode = smoothMode
             genQueue.async { [weak self] in
                 guard let self else { return }
+                // Seek/open superseded this pair: don't burn NE time.
+                self.genLock.lock()
+                let stale = epoch != self.genEpoch
+                if stale { self.genComputingKeys.remove(key) }
+                self.genLock.unlock()
+                if stale { return }
                 let buffers: [CVPixelBuffer]?
                 if mode == .vt {
                     buffers = self.computeVT(prev: a, next: b)
@@ -4651,13 +5351,13 @@ final class Renderer: NSObject, MTKViewDelegate {
                     buffers = self.computeRIFE(prev: a, next: b)
                 }
                 self.genLock.lock()
-                if let buffers, buffers.count == 3 { self.genCache[key] = buffers }
+                if let buffers, buffers.count == 3, epoch == self.genEpoch {
+                    self.genCache[key] = buffers
+                }
                 self.genComputingKeys.remove(key)
                 let genFailed = buffers == nil
-                // 4K P010 phases are ~28MB/pair: keep fewer cached.
-                if self.genCache.count > (a.width > 2560 ? 3 : 8) {
-                    self.genCache.removeAll()
-                }
+                // 4K/HDR phases are ~28MB/pair: keep fewer cached.
+                self.pruneGenCacheLocked(limit: wide ? 4 : 12)
                 self.genLock.unlock()
                 if genFailed {
                     // Hard-fail/fallback: start Vision flow now instead
@@ -5311,7 +6011,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         flowLock.lock()
         flowCache[flowKey(pair)] = (texture: texture, cut: cut)
         flowComputingKeys.remove(flowKey(pair))
-        if flowCache.count > 12 { flowCache.removeAll() }
+        // Oldest-PTS eviction, not removeAll (lookahead pairs).
+        while flowCache.count > 16 {
+            let oldest = flowCache.keys.min {
+                (Double($0.split(separator: "-").first ?? "0") ?? 0)
+                    < (Double($1.split(separator: "-").first ?? "0") ?? 0)
+            }
+            guard let oldest else { break }
+            flowCache.removeValue(forKey: oldest)
+        }
         flowTimes.append(ms)
         if flowTimes.count > 8 { flowTimes.removeFirst() }
         flowMsAvg = flowMsAvg == 0 ? ms : flowMsAvg + (ms - flowMsAvg) * 0.15
@@ -5522,13 +6230,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         cachedFrameTexture = nil; cachedFrameKey = nil
         cacheCandidateKey = nil; cacheCandidateCount = 0
         flowReadyPair = nil; flowTexture = nil; pairCut = false
-        genLock.lock(); genCache.removeAll(); genLock.unlock()
+        genLock.lock(); genCache.removeAll(); genEpoch += 1; genLock.unlock()
         clearVTSRCache(resetCounters: false)
         genUpscaledTextures = [nil, nil, nil]; genUpscaledKey = ""
         metalFXEncodedPair = nil
         flowLock.lock(); flowCache.removeAll(); flowLock.unlock()
         lastAlphaPair = nil; lastAlpha = -1
         adaptiveHighSince = nil; adaptiveLowSince = nil // seek hold time must not count as sustained GPU load/headroom
+        governorHighSince = nil; governorLowSince = nil // governor level kept, timers restart
         needsTemporalReset = true
         awaitingCompleteFrame = true
         forcePresentAfterSeek = true
@@ -5565,7 +6274,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // EDR output: linear values >1 (100 nits = 1.0), soft rolloff
         // at the screen headroom cap. Inactive = SDR tone-map as before.
         put(Int32(edrActive ? 1 : 0)); put(edrHeadroom)
-        put(Float(0)); put(Float(0))
+        put(dovi.trimChroma); put(Float(0))
         return data
     }
     func encodeHDRPlanar(_ cmd: MTLCommandBuffer, y: MTLTexture, uv: MTLTexture,
@@ -5595,7 +6304,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             int numPivots0; int numPivots1; int numPivots2; int pad;
             float pivots[27];
             float polyCoef[72];
-            int edrMode; float edrHeadroom; float pad2; float pad3;
+            int edrMode; float edrHeadroom; float trimChroma; float pad3;
         };
         static float reshapeChannel(float x, int ch, constant HDRUniforms &u) {
             int np = ch == 0 ? u.numPivots0 : (ch == 1 ? u.numPivots1 : u.numPivots2);
@@ -5621,6 +6330,39 @@ final class Renderer: NSObject, MTKViewDelegate {
             float a = 0.17883277, b = 0.28466892, c = 0.55991073;
             return e <= 0.5 ? e*e/3.0 : (exp((e-c)/a) + b) / 12.0; // scene linear, 1.0 = 1000 nits nominal
         }
+        static float pqEncode(float nits) {
+            float m1 = 2610.0/16384.0, m2 = 2523.0/4096.0*128.0;
+            float c1 = 3424.0/4096.0, c2 = 2413.0/4096.0*32.0, c3 = 2392.0/4096.0*32.0;
+            float y = pow(max(nits, 0.0) / 10000.0, m1);
+            return pow((c1 + c2*y) / (1.0 + c3*y), m2);
+        }
+        // Restrained DV trim on display-normalized linear (1 = target
+        // max), in normalized PQ domain: pq = PQ(disp*target)/PQ(target).
+        // Influence clamps (trims are authored for one target display;
+        // ours differs, and extreme test trims must not crush/lift the
+        // whole scene): slope/power deviations halved, clamped to
+        // [0.9, 1.1]; offset scaled 0.1 in PQ units (max +-0.05, so
+        // trim_offset -0.5 darkens 10 nits to ~7, not to black;
+        // +0.5 lifts it to ~14). Chroma+saturation (ST 2094-10 eq. 9
+        // direction) as a luma-relative factor, clamped [0.75, 1.25].
+        static float3 applyTrim(float3 disp, float targetNits,
+                                constant HDRUniforms &u) {
+            float pqT = pqEncode(targetNits);
+            float3 pq = float3(pqEncode(disp.r * targetNits),
+                               pqEncode(disp.g * targetNits),
+                               pqEncode(disp.b * targetNits)) / pqT;
+            float slope = clamp(1.0 + (u.trimSlope - 1.0) * 0.5, 0.9, 1.1);
+            float offset = clamp(u.trimOffset, -0.5, 0.5) * 0.1;
+            float power = clamp(1.0 + (u.trimPower - 1.0) * 0.5, 0.9, 1.1);
+            pq = pow(saturate(pq * slope + offset), float3(power));
+            float3 out = float3(pqEOTF(pq.r * pqT), pqEOTF(pq.g * pqT),
+                                pqEOTF(pq.b * pqT)) * 10000.0 / targetNits;
+            float sat = clamp(1.0 + 0.5 * (clamp(u.trimChroma, -0.5, 0.5)
+                                           + clamp(u.trimSaturation, -0.5, 0.5)),
+                              0.75, 1.25);
+            float luma = dot(out, float3(0.2627, 0.6780, 0.0593));
+            return max(mix(float3(luma), out, sat), float3(0.0));
+        }
         // Float throughout: PQ EOTF, nits, gamut and RPU trims (half
         // would crush highlight steps, and EDR output exceeds 1.0).
         static float3 tonemapRGB(float3 e, constant HDRUniforms &u) {
@@ -5642,42 +6384,48 @@ final class Renderer: NSObject, MTKViewDelegate {
                 dot(lin, float3(-0.1246,  1.1329, -0.0083)),
                 dot(lin, float3(-0.0182, -0.1006,  1.1187)));
             rgb709 = max(rgb709, float3(0.0));
-            // BT.2390-ish: scale by peak (dynamic per-frame when RPU present),
-            // soft knee above 0.75, target 100 nits SDR white
+            // Base tone map first, trim second. ST 2094-10 eq. (8)
+            // applies slope/offset/power to the value ALREADY mapped
+            // to the target display, normalized by target max:
+            //   F = clamp((E/y3)*g + o, 0, 1)^P * y3
+            // The old code applied trims to rgb/peak (source-linear,
+            // most pixels < 0.1), so a -0.5 offset saturated nearly
+            // everything to black. libplacebo restrains further: it
+            // ignores L2/L8 SOP entirely and tone-maps from L1.
+            // We keep a restrained trim (below) in normalized PQ
+            // domain, where offset is perceptually uniform.
             float peak = max(u.peakNits, 100.0);
-            if (u.hasRPU != 0) {
-                // Trim pass in normalized PQ-ish domain: slope/offset/power
-                float3 t = saturate(rgb709 / peak);
-                t = pow(saturate(t * u.trimSlope + u.trimOffset),
-                        float3(max(u.trimPower, 0.05)));
-                rgb709 = t * peak;
-                // Saturation trim around luma
-                float luma = dot(rgb709, float3(0.2627, 0.6780, 0.0593));
-                rgb709 = max(mix(float3(luma), rgb709, u.trimSaturation), float3(0.0));
-            }
+            float3 disp;        // display-normalized linear, 1 = target max
+            float targetNits;
             if (u.edrMode != 0) {
                 // EDR linear: diffuse white 100 nits = 1.0, highlights
-                // keep their real luminance ratio (DV RPU peak/trims
-                // already applied above). Soft knee only near the
-                // screen headroom cap so speculars roll off instead
+                // keep their real luminance ratio. Soft knee only near
+                // the screen headroom cap so speculars roll off instead
                 // of clipping at the compositor.
                 float3 lin = rgb709 / 100.0;
                 float cap = max(u.edrHeadroom, 1.0);
                 float knee = cap * 0.75;
                 float3 over = cap - (cap - knee) * (cap - knee)
                             / max(lin - knee + (cap - knee), 1e-4);
-                return select(lin, over, lin > knee);
+                disp = select(lin, over, lin > knee) / cap;
+                targetNits = cap * 100.0;
+            } else {
+                float3 x = rgb709 / peak;             // 0..1 at mastering peak
+                float knee = 0.75;
+                float3 over = 1.0 - (1.0-knee)*(1.0-knee) / max(x - knee + (1.0-knee), 1e-4);
+                float3 y = select(x, over, x > knee);
+                // Reinhard fallback blend for very bright peaks keeps highlights
+                disp = mix(y, x / (x + 0.25), 0.25);
+                targetNits = 100.0;
             }
-            float3 x = rgb709 / peak;                 // 0..1 at mastering peak
-            float knee = 0.75;
-            float3 y = x;
-            float3 over = 1.0 - (1.0-knee)*(1.0-knee) / max(x - knee + (1.0-knee), 1e-4);
-            y = select(y, over, x > knee);
-            float3 sdr = y * (peak / 100.0) / (peak / 100.0); // peak maps to 1.0
-            // Reinhard fallback blend for very bright peaks keeps highlights
-            sdr = mix(sdr, x / (x + 0.25), 0.25);
+            if (u.hasRPU != 0) {
+                disp = applyTrim(disp, targetNits, u);
+            }
+            if (u.edrMode != 0) {
+                return disp * max(u.edrHeadroom, 1.0);
+            }
             // BT.709 OETF (approx gamma)
-            return pow(saturate(sdr), float3(1.0/2.2));
+            return pow(saturate(disp), float3(1.0/2.2));
         }
         kernel void tonemap(texture2d<float, access::read> inTex [[texture(0)]],
                             texture2d<float, access::write> outTex [[texture(1)]],
@@ -6027,7 +6775,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func prepareMotionBlur(drawable: MTLTexture,
                            offX: Int, offY: Int, outW: Int, outH: Int,
                            playing: Bool) -> MotionBlurState? {
-        guard motionBlur != .off, playing, outW > 0, outH > 0,
+        guard effectiveMotionBlur != .off, playing, outW > 0, outH > 0,
               finalEffectsPipeline != nil else {
             if !playing { accumValid = false }
             return nil
@@ -6057,7 +6805,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         accumValid = true; accumKey = key; accumLastPTS = pts
         // Alpha is per-120Hz-vsync; scale for other refresh rates.
         let alpha: Float = reset ? 0
-            : pow(motionBlur.alpha, Float(max(0.25, refreshInterval * 120)))
+            : pow(effectiveMotionBlur.alpha, Float(max(0.25, refreshInterval * 120)))
         return MotionBlurState(prev: prevTex, accum: accumTex, alpha: alpha)
     }
     func encodeAccumUpdate(cmd: MTLCommandBuffer, drawable: MTLTexture,
@@ -6510,6 +7258,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         genFailedModes = genFailedModes.filter { !$0.hasPrefix("vt-") }; genLock.unlock()
         flowLock.lock(); flowSlowWarned = false; flowLock.unlock()
         adaptiveSpatialActive = false; adaptiveHighSince = nil; adaptiveLowSince = nil
+        resetGovernor() // new file re-earns degrade from full quality
         gpuStatsLock.lock(); gpuMsAvg = 0; gpuStatsLock.unlock() // stale EMA must not downgrade the new file
         lastSeenSeekGeneration = -1; hasPresentedGoodFrame = false
         invalidateFrameStateForSeek() // also nils plane/next/cache textures
@@ -6606,6 +7355,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         let tplAnime = animeTemplate, tplHDR = hdrTemplate
         let tplCustom = customTemplate
         let tplDirty = templateDirty
+        let graphOn = graphEnabled
+        let graphWasDirty = graphDirty
+        graphDirty = false
+        let govOn = governorEnabled
+        let govWasDirty = governorDirty
+        governorDirty = false
         let tplPending = templatePending
         templateDirty = false
         // Snapshot everything needed on the calling (main) thread; the
@@ -6633,7 +7388,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                            scalerPersistenceName,
                            edrEnabled, sdrExpansion.rawValue,
                            motionBlur.rawValue)
-        } else if globalSmooth == nil && globalEDR == nil && globalExpansion == nil && globalBlur == nil && !tplDirty { return }
+        } else if globalSmooth == nil && globalEDR == nil && globalExpansion == nil && globalBlur == nil && !tplDirty && !graphWasDirty && !govWasDirty { return }
         // else: no file open, global-default-only save (Smooth toggled
         // before opening anything)
         lastStateSave = Date()
@@ -6649,6 +7404,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.animeTemplate = tplAnime
             g.hdrTemplate = tplHDR
             g.customTemplate = tplCustom
+            g.graphEnabled = graphOn
+            g.governorEnabled = govOn
             dict["__global__"] = g
             if path != self.historySuppressedPath {
                 if let entry {
@@ -6797,6 +7554,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         let stageTiming = statsEnabled
         let stageBox = GPUStageBox()
         var currentStage = "prep"
+        // Frame graph: executor owns per-node command buffers, so
+        // rotateStage must not split them; prep+node GPU times feed
+        // stageBox and finishDraw adds the tail, keeping gpuMsAvg
+        // (adaptive scaler) a whole-frame number in graph mode too.
+        var graphActiveThisDraw = false
+        var graphAccounting = false
         func commitStage(final: Bool) {
             let name = currentStage
             let buf = cmd
@@ -6819,7 +7582,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             buf.commit()
         }
         func rotateStage(_ next: String) {
-            guard stageTiming, next != currentStage,
+            guard !graphActiveThisDraw, stageTiming, next != currentStage,
                   let fresh = queue.makeCommandBuffer() else {
                 currentStage = next; return
             }
@@ -6829,7 +7592,26 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         func finishDraw() {
             cmd.present(drawable)
-            if stageTiming { commitStage(final: true) } else { cmd.commit() }
+            if stageTiming {
+                if graphAccounting { currentStage = "tail" }
+                commitStage(final: true)
+                return
+            }
+            // Whole-frame GPU EMA for the adaptive scaler. Attached
+            // here (not at draw start) so graph draws, which commit
+            // prep/node buffers early, are not timed on prep alone.
+            let buf = cmd
+            let accounting = graphAccounting
+            buf.addCompletedHandler { [weak self] b in
+                let ms = (b.gpuEndTime - b.gpuStartTime) * 1000
+                guard let self, ms > 0, ms < 1000 else { return }
+                self.gpuStatsLock.lock()
+                let total = accounting ? stageBox.totalMs + ms : ms
+                self.gpuMsAvg = self.gpuMsAvg == 0 ? total
+                    : self.gpuMsAvg + (total - self.gpuMsAvg) * 0.05
+                self.gpuStatsLock.unlock()
+            }
+            cmd.commit()
         }
         // stats: draw fps over a 0.5s window + GPU time from command buffer
         drawCountWindow += 1
@@ -6837,20 +7619,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         if drawNow - drawWindowStart >= 0.5 {
             drawFPS = Double(drawCountWindow) / (drawNow - drawWindowStart)
             drawCountWindow = 0; drawWindowStart = drawNow
-        }
-        if !stageTiming {
-            // EMA under lock in the completion handler; was a main-queue
-            // hop for every drawable (120x/sec) just to update one number.
-            // Always tracked now: adaptive scaler quality reads it even
-            // when the Stats overlay is off.
-            cmd.addCompletedHandler { [weak self] buf in
-                let ms = (buf.gpuEndTime - buf.gpuStartTime) * 1000
-                guard let self, ms > 0, ms < 1000 else { return }
-                self.gpuStatsLock.lock()
-                self.gpuMsAvg = self.gpuMsAvg == 0 ? ms
-                    : self.gpuMsAvg + (ms - self.gpuMsAvg) * 0.05
-                self.gpuStatsLock.unlock()
-            }
         }
         let player = self.player // nil in static-image mode
         drawable.addPresentedHandler { [weak self] d in
@@ -7090,6 +7858,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         scalerBypass = forceScalerBypass
             || (Double(srcTex.width) >= Double(outW) * 0.95 && Double(srcTex.height) >= Double(outH) * 0.95) // near-native: no MetalFX for a few px
         updateAdaptiveScaler(now: Date.timeIntervalSinceReferenceDate)
+        updateGovernor(now: Date.timeIntervalSinceReferenceDate)
         if scalerMode == .vtsr && !scalerBypass {
             maybeComputeVTSR(outW: outW, outH: outH)
         }
@@ -7099,7 +7868,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // grain — Temporal accumulation and grain must keep evolving).
         let pausedOrStatic = staticFrame != nil || (player?.isPaused ?? false)
         let repeatFrameCacheable = smoothMode == .off && postProfile.params.grain == 0
-            && motionBlur == .off // accumulation must keep evolving
+            && effectiveMotionBlur == .off // accumulation must keep evolving
             && (scalerBypass || effectiveScalerMode == .spatial)
         let cacheEligible = !screenshotRequested && !forcePresentAfterSeek && curFrame != nil
             && (pausedOrStatic || repeatFrameCacheable)
@@ -7114,7 +7883,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             "\(drawW)x\(drawH)", "\(outW)x\(outH)+\(offX)+\(offY)",
             "\(srcTex.width)x\(srcTex.height)", "\(srcTex.pixelFormat.rawValue)",
             "\(flowReady)", "\(pairCut)", "\(edrActive)",
-            sdrExpansion.rawValue, motionBlur.rawValue,
+            sdrExpansion.rawValue, effectiveMotionBlur.rawValue,
+            "\(governorEnabled ? governorLevel : -1)",
         ].joined(separator: "|") : nil
         // Paused Temporal/grain: let ~8 draws (67ms) accumulate/animate
         // before freezing into the cache, so paused quality is unchanged.
@@ -7274,217 +8044,497 @@ final class Renderer: NSObject, MTKViewDelegate {
         // resolution every vsync, post runs after as before. Any miss
         // (HDR, bypass, no pair, pipeline/scaler unavailable, invalid
         // interval) falls through to the existing multi-pass path.
-        rotateStage("scaler") // root cached convert/chroma/upscale
+        // The two stages are local functions so the frame graph can
+        // drive the identical code as nodes (own command buffer each)
+        // while the old path calls them inline on the frame buffer.
         var rootDone = false
         var rootPostInput: MTLTexture? = nil
         rootPathActive = false
-        if !scalerBypass, staticFrame == nil, smoothMode != .off,
-           outputInterpPipeline != nil,
-           let c = curFrame, let n = nextFrameData,
-           !c.isHDR, !n.isHDR, c.width == n.width, c.height == n.height,
-           c.width <= 2560,
-           (effectiveScalerMode == .spatial && scaler != nil)
-            || (effectiveScalerMode == .vtsr && scaler != nil)
-            || ((effectiveScalerMode == .temporal
-                 || effectiveScalerMode == .vtsr) && temporalScaler != nil
-                && depthTexture != nil && motionTexture != nil) {
+        // Shared root context: scaler stage fills, warp stage consumes.
+        var rootPair: (c: VideoFrame, n: VideoFrame)? = nil
+        var rootUpCur: MTLTexture? = nil
+        var rootUpNext: MTLTexture? = nil
+        var rootAlpha: Float = 0
+        var rootAmt: Float = 0
+        var graphPooledWarp: MTLTexture? = nil
+        var graphPostEncoded = false
+        var rootWarpFusedPending = false // graph: warp deferred into warp+post kernel
+        var graphRemaining: [GraphNode]? = nil
+        func graphNodeMs(_ name: String, _ ms: Double) {
+            self.gpuStatsLock.lock()
+            stageBox.totalMs += ms
+            if stageTiming {
+                let stage = name == "blurAccum" ? "blur"
+                    : name == "warp+post" ? "post" : name
+                let prev = self.gpuStageMsAvg[stage] ?? 0
+                self.gpuStageMsAvg[stage] = prev == 0 ? ms
+                    : prev + (ms - prev) * 0.05
+            }
+            self.gpuStatsLock.unlock()
+        }
+        // Post stage (shared old/graph): post kernel with the motion
+        // blur mix fused in-line (blurState alpha/prev), straight to
+        // the drawable. Returns false only if no encoder/pipeline.
+        func encodePost(cmd: MTLCommandBuffer, postInput: MTLTexture) -> Bool {
+            guard let postPipeline, let enc = cmd.makeComputeCommandEncoder()
+            else { return false }
+            struct PostUniforms { var offset: SIMD2<Int32>; var outSize: SIMD2<Int32>
+                                  var sharpenAmt: Float; var debandAmt: Float
+                                  var sigmoidAmt: Float; var grainAmt: Float
+                                  var ditherAmt: Float; var seed: Float
+                                  var edrMode: Float; var expandPeak: Float
+                                  var blurAlpha: Float; var pad: Float }
+            let pp = effectivePostParams
+            // 0 SDR drawable, 1 EDR + gamma input (SDR content),
+            // 2 EDR + linear HDR input (rgba16Float tone-map output).
+            let postEDRMode: Float = !edrActive ? 0
+                : (postInput.pixelFormat == .rgba16Float
+                   && curFrame?.isHDR == true) ? 2 : 1
+            var uniforms = PostUniforms(offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
+                                        outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
+                                        sharpenAmt: pp.sharpen, debandAmt: pp.deband,
+                                        sigmoidAmt: pp.sigmoid, grainAmt: pp.grain,
+                                        ditherAmt: pp.dither,
+                                        seed: Float(frameIndex % 1024) * 17.0,
+                                        edrMode: postEDRMode,
+                                        expandPeak: sdrExpansionActive
+                                            ? sdrExpansion.peak(headroom: edrHeadroom)
+                                            : 0,
+                                        blurAlpha: blurState?.alpha ?? 0,
+                                        pad: 0)
+            enc.setComputePipelineState(postPipeline)
+            enc.setTexture(postInput, index: 0)
+            enc.setTexture(drawable.texture, index: 1)
+            enc.setTexture(blurState?.prev ?? postInput, index: 2)
+            enc.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.size, index: 0)
+            enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.endEncoding()
+            return true
+        }
+
+        // Graph warp+post: post kernel sampling upCur/upNext with
+        // flow/alpha/occlusion directly (tiled), no warpTexture.
+        func encodeWarpPost(cmd: MTLCommandBuffer) -> Bool {
+            guard let warpPostPipeline, let (c, n) = rootPair,
+                  let upCur = rootUpCur, let upNext = rootUpNext,
+                  upCur.width == outW, upCur.height == outH,
+                  upNext.width == outW, upNext.height == outH,
+                  let enc = cmd.makeComputeCommandEncoder()
+            else { return false }
+            struct WarpPostUniforms { var offset: SIMD2<Int32>; var outSize: SIMD2<Int32>
+                                      var sharpenAmt: Float; var debandAmt: Float
+                                      var sigmoidAmt: Float; var grainAmt: Float
+                                      var ditherAmt: Float; var seed: Float
+                                      var edrMode: Float; var expandPeak: Float
+                                      var blurAlpha: Float; var pad: Float
+                                      var alpha: Float; var useFlow: Int32
+                                      var scaleX: Float; var scaleY: Float }
+            let pp = effectivePostParams
+            let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
+                && flowReadyPair != nil
+                && flowReadyPair! == (c.pts, n.pts) && !pairCut
+            var uniforms = WarpPostUniforms(
+                offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
+                outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
+                sharpenAmt: pp.sharpen, debandAmt: pp.deband,
+                sigmoidAmt: pp.sigmoid, grainAmt: pp.grain,
+                ditherAmt: pp.dither,
+                seed: Float(frameIndex % 1024) * 17.0,
+                edrMode: edrActive ? 1 : 0, // SDR gamma input (graph = SDR root)
+                expandPeak: sdrExpansionActive
+                    ? sdrExpansion.peak(headroom: edrHeadroom) : 0,
+                blurAlpha: blurState?.alpha ?? 0, pad: 0,
+                alpha: rootAlpha, useFlow: useFlow ? 1 : 0,
+                scaleX: Float(outW) / Float(srcTex.width),
+                scaleY: Float(outH) / Float(srcTex.height))
+            enc.setComputePipelineState(warpPostPipeline)
+            enc.setTexture(upCur, index: 0)
+            enc.setTexture(upNext, index: 1)
+            enc.setTexture(flowTexture ?? upNext, index: 2)
+            enc.setTexture(drawable.texture, index: 3)
+            enc.setTexture(blurState?.prev ?? upCur, index: 4)
+            enc.setBytes(&uniforms, length: MemoryLayout<WarpPostUniforms>.size, index: 0)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (outW + 15) / 16, height: (outH + 15) / 16, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.endEncoding()
+            if !loggedWarpPost {
+                loggedWarpPost = true
+                print("RyuMetal graph warp+post fused active \(outW)x\(outH) flow=\(useFlow) (no warpTexture)")
+                fflush(stdout)
+            }
+            return true
+        }
+        func encodeRootScaler(cmd: MTLCommandBuffer) -> Bool {
+            guard !scalerBypass, staticFrame == nil, smoothMode != .off,
+                  outputInterpPipeline != nil,
+                  let c = curFrame, let n = nextFrameData,
+                  !c.isHDR, !n.isHDR, c.width == n.width, c.height == n.height,
+                  c.width <= 2560,
+                  (effectiveScalerMode == .spatial && scaler != nil)
+                   || (effectiveScalerMode == .vtsr && scaler != nil)
+                   || ((effectiveScalerMode == .temporal
+                        || effectiveScalerMode == .vtsr) && temporalScaler != nil
+                       && depthTexture != nil && motionTexture != nil)
+            else { return false }
             let interval = n.pts - c.pts
-            if interval > 0.001 && interval < 0.25 {
-                // Base BGRA textures for both real frames.
-                var curBase: MTLTexture? = nil
-                var nextBase: MTLTexture? = nil
-                if c.planarSDR, n.planarSDR,
-                   let yTexture, let uvTexture, let nextYTexture, let nextUVTexture,
-                   sdrPlanarPipeline != nil {
-                    ensureBGRAtexture(&hdrOutTexture, width: srcTex.width, height: srcTex.height)
-                    ensureBGRAtexture(&hdrNextTexture, width: srcTex.width, height: srcTex.height)
-                    if let hdrOutTexture, let hdrNextTexture {
-                        if sdrConvertedCurPTS != c.pts {
-                            sdrConvertedCurPTS = c.pts
-                            encodeSDRPlanar(cmd, y: yTexture, uv: uvTexture,
-                                            out: hdrOutTexture, frame: c)
-                        }
-                        if sdrConvertedNextPTS != n.pts {
-                            sdrConvertedNextPTS = n.pts
-                            encodeSDRPlanar(cmd, y: nextYTexture, uv: nextUVTexture,
-                                            out: hdrNextTexture, frame: n)
-                        }
-                        curBase = hdrOutTexture; nextBase = hdrNextTexture
+            guard interval > 0.001 && interval < 0.25 else { return false }
+            // Base BGRA textures for both real frames.
+            var curBase: MTLTexture? = nil
+            var nextBase: MTLTexture? = nil
+            if c.planarSDR, n.planarSDR,
+               let yTexture, let uvTexture, let nextYTexture, let nextUVTexture,
+               sdrPlanarPipeline != nil {
+                ensureBGRAtexture(&hdrOutTexture, width: srcTex.width, height: srcTex.height)
+                ensureBGRAtexture(&hdrNextTexture, width: srcTex.width, height: srcTex.height)
+                if let hdrOutTexture, let hdrNextTexture {
+                    if sdrConvertedCurPTS != c.pts {
+                        sdrConvertedCurPTS = c.pts
+                        encodeSDRPlanar(cmd, y: yTexture, uv: uvTexture,
+                                        out: hdrOutTexture, frame: c)
                     }
-                } else if !c.planarSDR, !n.planarSDR,
-                          srcTex.pixelFormat == .bgra8Unorm,
-                          let nextTexture, nextTexture.pixelFormat == .bgra8Unorm {
-                    curBase = srcTex; nextBase = nextTexture
+                    if sdrConvertedNextPTS != n.pts {
+                        sdrConvertedNextPTS = n.pts
+                        encodeSDRPlanar(cmd, y: nextYTexture, uv: nextUVTexture,
+                                        out: hdrNextTexture, frame: n)
+                    }
+                    curBase = hdrOutTexture; nextBase = hdrNextTexture
                 }
-                if let curBase, let nextBase {
-                    // Cache identity: any change invalidates both slots.
-                    let key = "\(seekGeneration)|\(srcTex.width)x\(srcTex.height)"
-                        + "|\(outW)x\(outH)|\(effectiveScalerMode)"
-                        + "|\(postProfile.params.chroma)"
-                    if key != upscaledCacheKey {
-                        upscaledCacheKey = key
-                        upscaledCurPTS = -1; upscaledNextPTS = -1
-                        chromaCurPTS = -1; chromaNextPTS = -1
-                        if effectiveScalerMode == .temporal { needsTemporalReset = true }
-                    }
-                    // VT-SR feeds on original NV12 (ML chroma), so
-                    // the Anime chroma pre-pass would be wasted work.
-                    let amt: Float = effectiveScalerMode == .vtsr
-                        ? 0 : postProfile.params.chroma
-                    // Cur before next: Temporal accumulation in PTS order.
-                    if let curIn = chromaCached(cmd: cmd, frame: c, base: curBase,
-                                                amt: amt, next: false),
-                       let nextIn = chromaCached(cmd: cmd, frame: n, base: nextBase,
-                                                 amt: amt, next: true),
-                       let upCur = upscaledCached(cmd: cmd, frame: c, input: curIn,
-                                                  outW: outW, outH: outH, next: false),
-                       let upNext = upscaledCached(cmd: cmd, frame: n, input: nextIn,
-                                                   outW: outW, outH: outH, next: true) {
-                        // Alpha on the vsync grid, monotonic within pair
-                        // (same rule as the old interp path).
-                        let steps = max(1, Int((interval / refreshInterval).rounded()))
-                        let k = Int(((clock - c.pts) / refreshInterval).rounded())
-                        var alphaD = Double(min(steps, max(0, k))) / Double(steps)
-                        if let lp = lastAlphaPair, lp == (c.pts, n.pts),
-                           !(player?.isPaused ?? true),
-                           alphaD <= lastAlpha, lastAlpha < 1 {
-                            alphaD = min(1, lastAlpha + 1.0 / Double(steps))
+            } else if !c.planarSDR, !n.planarSDR,
+                      srcTex.pixelFormat == .bgra8Unorm,
+                      let nextTexture, nextTexture.pixelFormat == .bgra8Unorm {
+                curBase = srcTex; nextBase = nextTexture
+            }
+            guard let curBase, let nextBase else { return false }
+            // Cache identity: any change invalidates both slots.
+            let key = "\(seekGeneration)|\(srcTex.width)x\(srcTex.height)"
+                + "|\(outW)x\(outH)|\(effectiveScalerMode)"
+                + "|\(postProfile.params.chroma)"
+            if key != upscaledCacheKey {
+                upscaledCacheKey = key
+                upscaledCurPTS = -1; upscaledNextPTS = -1
+                chromaCurPTS = -1; chromaNextPTS = -1
+                if effectiveScalerMode == .temporal { needsTemporalReset = true }
+            }
+            // VT-SR feeds on original NV12 (ML chroma), so
+            // the Anime chroma pre-pass would be wasted work.
+            let amt: Float = effectiveScalerMode == .vtsr
+                ? 0 : postProfile.params.chroma
+            // Cur before next: Temporal accumulation in PTS order.
+            guard let curIn = chromaCached(cmd: cmd, frame: c, base: curBase,
+                                        amt: amt, next: false),
+               let nextIn = chromaCached(cmd: cmd, frame: n, base: nextBase,
+                                         amt: amt, next: true),
+               let upCur = upscaledCached(cmd: cmd, frame: c, input: curIn,
+                                          outW: outW, outH: outH, next: false),
+               let upNext = upscaledCached(cmd: cmd, frame: n, input: nextIn,
+                                           outW: outW, outH: outH, next: true) else { return false }
+            // Alpha on the vsync grid, monotonic within pair
+            // (same rule as the old interp path).
+            let steps = max(1, Int((interval / refreshInterval).rounded()))
+            let k = Int(((clock - c.pts) / refreshInterval).rounded())
+            var alphaD = Double(min(steps, max(0, k))) / Double(steps)
+            if let lp = lastAlphaPair, lp == (c.pts, n.pts),
+               !(player?.isPaused ?? true),
+               alphaD <= lastAlpha, lastAlpha < 1 {
+                alphaD = min(1, lastAlpha + 1.0 / Double(steps))
+            }
+            lastAlphaPair = (c.pts, n.pts); lastAlpha = alphaD
+            var alpha = Float(alphaD)
+            if pairCut { alpha = alpha < 0.5 ? 0 : 1 }
+            rootPair = (c, n)
+            rootUpCur = upCur; rootUpNext = upNext
+            rootAlpha = alpha; rootAmt = amt
+            return true
+        }
+        func encodeRootWarp(cmd: MTLCommandBuffer, usePool: Bool,
+                            graphFused: Bool = false) -> Bool {
+            guard let (c, n) = rootPair,
+                  let upCur = rootUpCur, let upNext = rootUpNext
+            else { return false }
+            let alpha = rootAlpha
+            let amt = rootAmt
+            // Generated modes (VT/RIFE): present the
+            // nearest generated phase; alpha edges use the
+            // cached upscaled real frames. Cache miss /
+            // unavailable / error falls through to the warp
+            // below: Blend normally, Flow only if the
+            // generated path hard-failed (maybeComputeFlow
+            // gate) -- Vision flow no longer runs behind a
+            // working VT/RIFE.
+            if isGeneratedMode, !pairCut, alpha > 0.001, alpha < 0.999 {
+                var generatedInput: MTLTexture? = nil
+                if alpha < 0.125 {
+                    generatedInput = upCur
+                } else if alpha > 0.875 {
+                    generatedInput = upNext
+                } else {
+                    let genKey = genKey(c, n)
+                    genLock.lock()
+                    let buffers = genCache[genKey]
+                    genLock.unlock()
+                    if let buffers, buffers.count == 3 {
+                        // Nearest phase: .2->.25 .4/.6->.5 .8->.75
+                        let phaseIdx = alpha < 0.375 ? 0 : alpha < 0.625 ? 1 : 2
+                        // Buffer dims: VT may generate at
+                        // <=1920 wide from a wider source.
+                        let genW = CVPixelBufferGetWidth(buffers[phaseIdx])
+                        let genH = CVPixelBufferGetHeight(buffers[phaseIdx])
+                        let upKey = "\(genKey)|\(genW)x\(genH)|\(outW)x\(outH)|\(amt)"
+                        if upKey != genUpscaledKey {
+                            genUpscaledKey = upKey
+                            genUpscaledTextures = [nil, nil, nil]
                         }
-                        lastAlphaPair = (c.pts, n.pts); lastAlpha = alphaD
-                        var alpha = Float(alphaD)
-                        if pairCut { alpha = alpha < 0.5 ? 0 : 1 }
-                        rotateStage("warp") // root warp / generated phase
-                        // Generated modes (VT/RIFE): present the
-                        // nearest generated phase; alpha edges use the
-                        // cached upscaled real frames. Cache miss /
-                        // unavailable / error falls through to the warp
-                        // below: Blend normally, Flow only if the
-                        // generated path hard-failed (maybeComputeFlow
-                        // gate) -- Vision flow no longer runs behind a
-                        // working VT/RIFE.
-                        if isGeneratedMode, !pairCut, alpha > 0.001, alpha < 0.999 {
-                            var generatedInput: MTLTexture? = nil
-                            if alpha < 0.125 {
-                                generatedInput = upCur
-                            } else if alpha > 0.875 {
-                                generatedInput = upNext
-                            } else {
-                                let genKey = "\(smoothMode.persistenceName):\(flowKey((c.pts, n.pts)))"
-                                genLock.lock()
-                                let buffers = genCache[genKey]
-                                genLock.unlock()
-                                if let buffers, buffers.count == 3 {
-                                    // Nearest phase: .2->.25 .4/.6->.5 .8->.75
-                                    let phaseIdx = alpha < 0.375 ? 0 : alpha < 0.625 ? 1 : 2
-                                    // Buffer dims: VT may generate at
-                                    // <=1920 wide from a wider source.
-                                    let genW = CVPixelBufferGetWidth(buffers[phaseIdx])
-                                    let genH = CVPixelBufferGetHeight(buffers[phaseIdx])
-                                    let upKey = "\(genKey)|\(genW)x\(genH)|\(outW)x\(outH)|\(amt)"
-                                    if upKey != genUpscaledKey {
-                                        genUpscaledKey = upKey
-                                        genUpscaledTextures = [nil, nil, nil]
-                                    }
-                                    if let cached = genUpscaledTextures[phaseIdx],
-                                       cached.width == outW, cached.height == outH {
-                                        generatedInput = cached
-                                    } else if let genTex = generatedSDRTexture(
-                                        cmd: cmd, c: c, n: n, alpha: alpha) {
-                                        // Chroma (Anime) then Spatial
-                                        // upscale once per phase per pair;
-                                        // Spatial avoids polluting the
-                                        // Temporal history with generated
-                                        // frames. CVTexture ref is kept
-                                        // alive by the command buffer's
-                                        // retained pixel buffers below via
-                                        // genCache (buffers stay cached).
-                                        var scalerIn = genTex
-                                        var chromaOK = true
-                                        if amt > 0 {
-                                            if genChromaTexture == nil
-                                                || genChromaTexture!.width != genW
-                                                || genChromaTexture!.height != genH {
-                                                genChromaTexture = makeBGRAtexture(
-                                                    width: genW, height: genH)
-                                            }
-                                            if let genChromaTexture, let chromaPipeline,
-                                               let enc = cmd.makeComputeCommandEncoder() {
-                                                var a = amt
-                                                enc.setComputePipelineState(chromaPipeline)
-                                                enc.setTexture(genTex, index: 0)
-                                                enc.setTexture(genChromaTexture, index: 1)
-                                                enc.setBytes(&a, length: MemoryLayout<Float>.size, index: 0)
-                                                enc.dispatchThreads(
-                                                    MTLSize(width: genW, height: genH, depth: 1),
-                                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                                                enc.endEncoding()
-                                                scalerIn = genChromaTexture
-                                            } else { chromaOK = false }
-                                        }
-                                        if chromaOK,
-                                           let slot = encodeVTSpatial(
-                                            cmd: cmd, input: scalerIn,
-                                            outW: outW, outH: outH,
-                                            existing: nil) {
-                                                genUpscaledTextures[phaseIdx] = slot
-                                                generatedInput = slot
-                                                // Keep CVMetalTexture + pixel
-                                                // buffers alive until GPU done
-                                                let retainedBuffers = buffers
-                                                cmd.addCompletedHandler { _ in
-                                                    _ = retainedBuffers
-                                                }
-                                        }
-                                    }
-                                } else {
-                                    maybeComputeGenerated()
+                        if let cached = genUpscaledTextures[phaseIdx],
+                           cached.width == outW, cached.height == outH {
+                            generatedInput = cached
+                        } else if let genTex = generatedSDRTexture(
+                            cmd: cmd, c: c, n: n, alpha: alpha) {
+                            // Chroma (Anime) then Spatial
+                            // upscale once per phase per pair;
+                            // Spatial avoids polluting the
+                            // Temporal history with generated
+                            // frames. CVTexture ref is kept
+                            // alive by the command buffer's
+                            // retained pixel buffers below via
+                            // genCache (buffers stay cached).
+                            var scalerIn = genTex
+                            var chromaOK = true
+                            if amt > 0 {
+                                if genChromaTexture == nil
+                                    || genChromaTexture!.width != genW
+                                    || genChromaTexture!.height != genH {
+                                    genChromaTexture = makeBGRAtexture(
+                                        width: genW, height: genH)
                                 }
+                                if let genChromaTexture, let chromaPipeline,
+                                   let enc = cmd.makeComputeCommandEncoder() {
+                                    var a = amt
+                                    enc.setComputePipelineState(chromaPipeline)
+                                    enc.setTexture(genTex, index: 0)
+                                    enc.setTexture(genChromaTexture, index: 1)
+                                    enc.setBytes(&a, length: MemoryLayout<Float>.size, index: 0)
+                                    enc.dispatchThreads(
+                                        MTLSize(width: genW, height: genH, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                                    enc.endEncoding()
+                                    scalerIn = genChromaTexture
+                                } else { chromaOK = false }
                             }
-                            if let generatedInput {
-                                rootPostInput = generatedInput
-                                rootDone = true
-                                rootPathActive = true
-                            }
-                        }
-                        if !rootDone, warpTexture == nil || warpTexture!.width != outW
-                            || warpTexture!.height != outH {
-                            warpTexture = makeBGRAtexture(width: outW, height: outH)
-                        }
-                        if !rootDone, let warpTexture, let outputInterpPipeline,
-                           let enc = cmd.makeComputeCommandEncoder() {
-                            struct OutInterpUniforms { var alpha: Float; var useFlow: Int32
-                                                       var flowScale: Float; var flowSign: Float
-                                                       var scaleX: Float; var scaleY: Float
-                                                       var pad0: Float; var pad1: Float }
-                            let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
-                                && flowReadyPair != nil
-                                && flowReadyPair! == (c.pts, n.pts) && !pairCut
-                            var u = OutInterpUniforms(
-                                alpha: alpha, useFlow: useFlow ? 1 : 0,
-                                flowScale: 4.0, flowSign: -1.0,
-                                scaleX: Float(outW) / Float(srcTex.width),
-                                scaleY: Float(outH) / Float(srcTex.height),
-                                pad0: 0, pad1: 0)
-                            enc.setComputePipelineState(outputInterpPipeline)
-                            enc.setTexture(upCur, index: 0)
-                            enc.setTexture(upNext, index: 1)
-                            enc.setTexture(flowTexture ?? upNext, index: 2)
-                            enc.setTexture(warpTexture, index: 3)
-                            enc.setBytes(&u, length: MemoryLayout<OutInterpUniforms>.size, index: 0)
-                            enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
-                                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                            enc.endEncoding()
-                            rootPostInput = warpTexture
-                            rootDone = true
-                            rootPathActive = true
-                            if !loggedRootPath {
-                                loggedRootPath = true
-                                print("RyuMetal root path: cached upscale \(srcTex.width)x\(srcTex.height)->\(outW)x\(outH) + output warp flow=\(useFlow)")
-                                fflush(stdout)
+                            if chromaOK,
+                               let slot = encodeVTSpatial(
+                                cmd: cmd, input: scalerIn,
+                                outW: outW, outH: outH,
+                                existing: nil) {
+                                    genUpscaledTextures[phaseIdx] = slot
+                                    generatedInput = slot
+                                    // Keep CVMetalTexture + pixel
+                                    // buffers alive until GPU done
+                                    let retainedBuffers = buffers
+                                    cmd.addCompletedHandler { _ in
+                                        _ = retainedBuffers
+                                    }
                             }
                         }
+                    } else {
+                        maybeComputeGenerated()
                     }
                 }
+                if let generatedInput {
+                    rootPostInput = generatedInput
+                    rootDone = true
+                    rootPathActive = true
+                }
+            }
+            if !rootDone, graphFused, warpPostPipeline != nil {
+                // Defer warp into the warp+post node: it samples
+                // upCur/upNext/flow directly, no warpTexture pass.
+                // Generated-phase hits above already set rootDone
+                // with a real post input and keep plain post.
+                rootWarpFusedPending = true
+                rootDone = true
+                rootPathActive = true
+            }
+            if !rootDone {
+                if usePool {
+                    // Graph path: warp texture from the pool, released
+                    // back after the post node has been committed.
+                    graphPooledWarp = frameGraph.acquireTexture(
+                        device: device, width: outW, height: outH,
+                        format: .bgra8Unorm)
+                    warpTexture = graphPooledWarp
+                        ?? makeBGRAtexture(width: outW, height: outH)
+                } else if warpTexture == nil || warpTexture!.width != outW
+                            || warpTexture!.height != outH {
+                    warpTexture = makeBGRAtexture(width: outW, height: outH)
+                }
+            }
+            if !rootDone, let warpTexture, let outputInterpPipeline,
+               let enc = cmd.makeComputeCommandEncoder() {
+                struct OutInterpUniforms { var alpha: Float; var useFlow: Int32
+                                           var flowScale: Float; var flowSign: Float
+                                           var scaleX: Float; var scaleY: Float
+                                           var pad0: Float; var pad1: Float }
+                let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
+                    && flowReadyPair != nil
+                    && flowReadyPair! == (c.pts, n.pts) && !pairCut
+                var u = OutInterpUniforms(
+                    alpha: alpha, useFlow: useFlow ? 1 : 0,
+                    flowScale: 4.0, flowSign: -1.0,
+                    scaleX: Float(outW) / Float(srcTex.width),
+                    scaleY: Float(outH) / Float(srcTex.height),
+                    pad0: 0, pad1: 0)
+                enc.setComputePipelineState(outputInterpPipeline)
+                enc.setTexture(upCur, index: 0)
+                enc.setTexture(upNext, index: 1)
+                enc.setTexture(flowTexture ?? upNext, index: 2)
+                enc.setTexture(warpTexture, index: 3)
+                enc.setBytes(&u, length: MemoryLayout<OutInterpUniforms>.size, index: 0)
+                enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                enc.endEncoding()
+                rootPostInput = warpTexture
+                rootDone = true
+                rootPathActive = true
+                if !loggedRootPath {
+                    loggedRootPath = true
+                    print("RyuMetal root path: cached upscale \(srcTex.width)x\(srcTex.height)->\(outW)x\(outH) + output warp flow=\(useFlow)")
+                    fflush(stdout)
+                }
+            }
+            return rootDone
+        }
+        // Frame graph candidate mirrors encodeRootScaler's guard
+        // (keep in sync; a drift only costs a failed node + fallback).
+        // HDR / bypass / static / Smooth Off never enter: old path.
+        let graphCandidate: Bool = {
+            guard graphEnabled, !scalerBypass, staticFrame == nil,
+                  smoothMode != .off, outputInterpPipeline != nil,
+                  let c = curFrame, let n = nextFrameData,
+                  !c.isHDR, !n.isHDR, c.width == n.width,
+                  c.height == n.height, c.width <= 2560
+            else { return false }
+            return (effectiveScalerMode == .spatial && scaler != nil)
+                || (effectiveScalerMode == .vtsr && scaler != nil)
+                || ((effectiveScalerMode == .temporal
+                     || effectiveScalerMode == .vtsr)
+                    && temporalScaler != nil
+                    && depthTexture != nil && motionTexture != nil)
+        }()
+        if graphCandidate, let fresh = queue.makeCommandBuffer() {
+            // One plan for the whole SDR chain. scaler+warp execute
+            // now; warp+post+blur execute at the post point below, after
+            // the existing middle segment (frameIndex, postInput
+            // selection) which is a no-op when rootDone. blurMix is
+            // fused into post (mix already in the post kernel): the
+            // executor skips it; blurAccum still runs as its own node.
+            var graphNodes: [GraphNode] = [
+                GraphNode(name: "scaler", inputs: ["srcCur", "srcNext"],
+                          outputs: ["upCur", "upNext"],
+                          fusableWithNext: false, fusedInto: nil,
+                          cost: 0.45, quality: 1,
+                          execute: { nodeCmd in
+                              encodeRootScaler(cmd: nodeCmd) }),
+                // Warp prepare: generated-phase selection, or defer
+                // to the fused warp+post kernel (no warpTexture).
+                // Its own buffer only carries generated-phase work;
+                // the warp math itself is inside warp+post.
+                GraphNode(name: "warp", inputs: ["upCur", "upNext", "flow"],
+                          outputs: ["warpOut"],
+                          fusableWithNext: true, fusedInto: nil,
+                          cost: 0.20, quality: 0.95,
+                          execute: { nodeCmd in
+                              encodeRootWarp(cmd: nodeCmd, usePool: true,
+                                             graphFused: true) }),
+                GraphNode(name: "warp+post",
+                          inputs: ["warpOut", "upCur", "upNext", "flow", "blurPrev"],
+                          outputs: ["drawable"],
+                          fusableWithNext: blurState != nil, fusedInto: nil,
+                          cost: 0.42, quality: 1,
+                          execute: { nodeCmd in
+                              if rootWarpFusedPending {
+                                  graphPostEncoded = encodeWarpPost(cmd: nodeCmd)
+                                  if graphPostEncoded { return true }
+                                  // Fused encode failed: plain post on
+                                  // upCur is wrong picture; report miss
+                                  // so blurAccum reseeds, next draw retries.
+                                  return false
+                              }
+                              guard let postInput = rootPostInput
+                              else { return false }
+                              graphPostEncoded = encodePost(
+                                  cmd: nodeCmd, postInput: postInput)
+                              return graphPostEncoded }),
+            ]
+            if let blurState {
+                graphNodes.append(GraphNode(
+                    name: "blurMix", inputs: ["warpOut", "blurPrev"],
+                    outputs: ["drawableBlurred"],
+                    fusableWithNext: false, fusedInto: "warp+post",
+                    cost: 0, quality: 1,
+                    execute: { _ in true })) // never runs: fused into post
+                graphNodes.append(GraphNode(
+                    name: "blurAccum", inputs: ["drawableBlurred"],
+                    outputs: ["accumNext"],
+                    fusableWithNext: false, fusedInto: nil,
+                    cost: 0.05, quality: 1,
+                    execute: { nodeCmd in
+                        if graphPostEncoded {
+                            self.encodeAccumUpdate(
+                                cmd: nodeCmd, drawable: drawable.texture,
+                                offX: offX, offY: offY,
+                                outW: outW, outH: outH, state: blurState)
+                            return true
+                        }
+                        self.accumValid = false // reseed next draw
+                        return false
+                    }))
+            }
+            let graphPlan = frameGraph.plan(graphNodes)
+            // Commit prep (letterbox clear etc.) before node buffers:
+            // same queue, so commit order is GPU order and the clear
+            // cannot land after post. Tail work encodes into fresh.
+            graphAccounting = true
+            if stageTiming {
+                commitStage(final: false) // currentStage == "prep"
+            } else {
+                let prep = cmd
+                prep.addCompletedHandler { [weak self] b in
+                    let ms = (b.gpuEndTime - b.gpuStartTime) * 1000
+                    guard let self, ms >= 0, ms < 1000 else { return }
+                    self.gpuStatsLock.lock()
+                    stageBox.totalMs += ms
+                    self.gpuStatsLock.unlock()
+                }
+                prep.commit()
+            }
+            cmd = fresh
+            graphActiveThisDraw = true
+            frameGraph.execute(
+                graphPlan.filter { $0.name == "scaler" || $0.name == "warp" },
+                queue: queue, onNodeMs: graphNodeMs)
+            graphActiveThisDraw = false
+            frameGraph.noteActive(rootDone)
+            if rootDone {
+                graphRemaining = graphPlan.filter {
+                    $0.name != "scaler" && $0.name != "warp" }
+                currentStage = "post"
+            } else {
+                // Node miss (interval/base/cache): old multi-pass
+                // path continues below in cmd, exactly as before.
+                if let graphPooledWarp {
+                    frameGraph.releaseTexture(graphPooledWarp)
+                    warpTexture = nil
+                }
+                currentStage = "warp"
+            }
+        } else {
+            if graphEnabled { frameGraph.noteActive(false) }
+            rotateStage("scaler") // root cached convert/chroma/upscale
+            if encodeRootScaler(cmd: cmd) {
+                rotateStage("warp") // root warp / generated phase
+                _ = encodeRootWarp(cmd: cmd, usePool: false)
             }
         }
 
@@ -7526,7 +8576,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                        var alpha: Float; var pad0: Float
                                        var pad1: Float; var pad2: Float }
                 // layout: int2+int2+10*float = 56 bytes, mirrors Metal struct
-                let pp = postProfile.params
+                let pp = effectivePostParams
                 var fu = FusedUniforms(offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
                                        outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
                                        sharpenAmt: pp.sharpen, debandAmt: pp.deband,
@@ -7905,50 +8955,35 @@ final class Renderer: NSObject, MTKViewDelegate {
             finishDraw(); return
         }
         var postEncoded = fusedDone
-        if !fusedDone { rotateStage("post") }
-        if !fusedDone, let postPipeline, let enc = cmd.makeComputeCommandEncoder() {
-            struct PostUniforms { var offset: SIMD2<Int32>; var outSize: SIMD2<Int32>
-                                  var sharpenAmt: Float; var debandAmt: Float
-                                  var sigmoidAmt: Float; var grainAmt: Float
-                                  var ditherAmt: Float; var seed: Float
-                                  var edrMode: Float; var expandPeak: Float
-                                  var blurAlpha: Float; var pad: Float }
-            let pp = postProfile.params
-            // 0 SDR drawable, 1 EDR + gamma input (SDR content),
-            // 2 EDR + linear HDR input (rgba16Float tone-map output).
-            let postEDRMode: Float = !edrActive ? 0
-                : (postInput.pixelFormat == .rgba16Float
-                   && curFrame?.isHDR == true) ? 2 : 1
-            var uniforms = PostUniforms(offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
-                                        outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
-                                        sharpenAmt: pp.sharpen, debandAmt: pp.deband,
-                                        sigmoidAmt: pp.sigmoid, grainAmt: pp.grain,
-                                        ditherAmt: pp.dither,
-                                        seed: Float(frameIndex % 1024) * 17.0,
-                                        edrMode: postEDRMode,
-                                        expandPeak: sdrExpansionActive
-                                            ? sdrExpansion.peak(headroom: edrHeadroom)
-                                            : 0,
-                                        blurAlpha: blurState?.alpha ?? 0,
-                                        pad: 0)
-            enc.setComputePipelineState(postPipeline)
-            enc.setTexture(postInput, index: 0)
-            enc.setTexture(drawable.texture, index: 1)
-            enc.setTexture(blurState?.prev ?? postInput, index: 2)
-            postEncoded = true
-            enc.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.size, index: 0)
-            enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-            enc.endEncoding()
-        }
-        if let blurState {
-            if postEncoded {
-                rotateStage("blur") // accum update only; mix was in post
-                encodeAccumUpdate(cmd: cmd, drawable: drawable.texture,
-                                  offX: offX, offY: offY, outW: outW, outH: outH,
-                                  state: blurState)
-            } else {
-                accumValid = false // no post this draw: reseed next
+        if let graphRemaining {
+            // Graph suffix: warp+post (+ fused blurMix, skipped) and
+            // blurAccum as nodes, each with its own command buffer.
+            graphActiveThisDraw = true
+            frameGraph.execute(graphRemaining, queue: queue,
+                               onNodeMs: graphNodeMs)
+            graphActiveThisDraw = false
+            postEncoded = graphPostEncoded
+            if let graphPooledWarp {
+                // Post node committed: pooled warp texture can be
+                // reused next frame (commit order = GPU order).
+                frameGraph.releaseTexture(graphPooledWarp)
+                warpTexture = nil
+            }
+        } else {
+            if !fusedDone { rotateStage("post") }
+            if !fusedDone {
+                postEncoded = encodePost(cmd: cmd, postInput: postInput)
+            }
+            if let blurState {
+                if postEncoded {
+                    rotateStage("blur") // accum update only; mix in post
+                    encodeAccumUpdate(cmd: cmd, drawable: drawable.texture,
+                                      offX: offX, offY: offY,
+                                      outW: outW, outH: outH,
+                                      state: blurState)
+                } else {
+                    accumValid = false // no post: reseed next
+                }
             }
         }
         if let frameCacheKey {
@@ -8187,6 +9222,8 @@ final class UIController: NSObject {
     let hdrButton = NSButton(title: "HDR", target: nil, action: nil)
     let blurButton = NSButton(title: "Blur", target: nil, action: nil)
     let templateButton = NSButton(title: "Tpl:Auto", target: nil, action: nil)
+    let graphButton = NSButton(title: "Graph", target: nil, action: nil)
+    let governorButton = NSButton(title: "Gov", target: nil, action: nil)
     let thumbView = NSImageView(frame: .zero)
     let statsButton = NSButton(title: "Stats", target: nil, action: nil)
     let chaptersButton = NSButton(title: "Chap", target: nil, action: nil)
@@ -8268,7 +9305,7 @@ final class UIController: NSObject {
         nextChapterButton.target = self; nextChapterButton.action = #selector(nextChapter)
         nextButton.target = self; nextButton.action = #selector(nextEpisode)
         screenshotButton.target = self; screenshotButton.action = #selector(screenshot)
-        textButton(openButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
+        textButton(openButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(governorButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
         playButton.target = self; playButton.action = #selector(togglePlay)
         audioButton.target = self; audioButton.action = #selector(showAudioMenu(_:))
         subtitleButton.target = self; subtitleButton.action = #selector(showSubtitleMenu(_:))
@@ -8297,6 +9334,10 @@ final class UIController: NSObject {
         blurButton.toolTip = "Motion blur: Off / Low / Medium / High (temporal accumulation)"
         templateButton.target = self; templateButton.action = #selector(showTemplateMenu(_:))
         templateButton.toolTip = "Settings template: Auto (by content) / Anime / 4K HDR / Custom. Manual toggles switch to Custom; per-file settings win"
+        graphButton.target = self; graphButton.action = #selector(toggleGraph)
+        graphButton.toolTip = "Frame graph: SDR root chain (scaler/warp/post/blur) as topo-sorted nodes with per-node timing; HDR/bypass/static keep the old path"
+        governorButton.target = self; governorButton.action = #selector(toggleGovernor)
+        governorButton.toolTip = "Quality governor: GPU budget 7.5ms at 120Hz; sustained over-budget degrades blur -> post sharpen/deband -> Temporal-to-Spatial, restores on headroom"
         statsButton.target = self; statsButton.action = #selector(toggleStats)
         chaptersButton.target = self; chaptersButton.action = #selector(showChaptersMenu(_:))
         chaptersButton.toolTip = "Chapters"
@@ -8375,7 +9416,7 @@ final class UIController: NSObject {
         timeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timeLabel.lineBreakMode = .byTruncatingTail
         let row = NSStackView(views: [playButton, prevChapterButton, nextChapterButton, nextButton, openButton, timeLabel, spacer, volumeIcon, volumeSlider,
-                                      audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, statsButton, screenshotButton, fullscreenButton])
+                                      audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, graphButton, governorButton, statsButton, screenshotButton, fullscreenButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
@@ -8572,6 +9613,8 @@ final class UIController: NSObject {
             setTitle(hdrButton, renderer.edrButtonTitle)
             setTitle(blurButton, renderer.motionBlur.buttonTitle)
             setTitle(templateButton, renderer.templateButtonTitle)
+            setTitle(graphButton, renderer.graphButtonTitle)
+            setTitle(governorButton, renderer.governorButtonTitle)
             setTitle(statsButton, renderer.statsEnabled ? "Stats✓" : "Stats")
         }
         setHidden(statsPanel, !renderer.statsEnabled)
@@ -8614,12 +9657,29 @@ final class UIController: NSObject {
             lastChapterIndex = curIdx
         } else if lastChapterIndex == nil { lastChapterIndex = curIdx }
         lastChapterClock = nowClock; lastChapterFile = fileKey
-        // Auto-advance on EOF (drained queue + clock near end)
-        if !openPanelShowing, p.isFinishedDrained, p.duration > 0, nowClock >= p.duration - 1.0 {
-            if renderer.openNext() {
-                window?.title = "RyuMetal — \(renderer.currentURL?.lastPathComponent ?? "")"
-                showBar()
-                return
+        // EOF (drained queue + clock near end): auto-advance only
+        // when a next file actually exists; otherwise stop at
+        // duration and pause instead of letting the clock run past
+        // the end (2:17 / 1:50 bug). Next-file advance keeps the
+        // 1s-early threshold; the no-next stop waits for the real
+        // end so the audio tail is not cut.
+        if !openPanelShowing, p.isFinishedDrained, !p.isEnded {
+            // Unknown container duration: EOF is when scheduled audio
+            // also runs out (or immediately for silent files).
+            let unknownDurEOF = p.duration <= 0
+                && (p.scheduledAudioEnd.map { nowClock >= $0 - 0.05 } ?? true)
+            if renderer.nextURL != nil {
+                if unknownDurEOF || (p.duration > 0 && nowClock >= p.duration - 1.0),
+                   renderer.openNext() {
+                    window?.title = "RyuMetal — \(renderer.currentURL?.lastPathComponent ?? "")"
+                    showBar()
+                    return
+                }
+            } else if unknownDurEOF || (p.duration > 0 && nowClock >= p.duration - 0.05) {
+                if p.pauseAtEnd() {
+                    showOSD("Finished")
+                    showBar()
+                }
             }
         }
         guard barVisible else { return }
@@ -8648,7 +9708,8 @@ final class UIController: NSObject {
                 volumeSlider.doubleValue = Double(p.volume)
             }
         }
-        let shown = seekBar.isDragging ? seekBar.value : nowClock
+        let shownRaw = seekBar.isDragging ? seekBar.value : nowClock
+        let shown = dur > 0 ? min(max(0, shownRaw), dur) : max(0, shownRaw)
         setLabel(timeLabel, fmtTime(shown) + " / " + fmtTime(dur))
         setLabel(volumeIcon, p.volume <= 0.01 ? "🔇" : (p.volume < 0.5 ? "🔉" : "🔊"))
         let sp = p.currentSpeed
@@ -8748,6 +9809,12 @@ final class UIController: NSObject {
     }
     @objc func cycleMotionBlur() {
         showOSD(renderer.cycleMotionBlur()); showBar(); tick()
+    }
+    @objc func toggleGraph() {
+        showOSD(renderer.toggleGraph()); showBar(); tick()
+    }
+    @objc func toggleGovernor() {
+        showOSD(renderer.toggleGovernor()); showBar(); tick()
     }
     @objc func toggleStats() {
         renderer.statsEnabled.toggle()
