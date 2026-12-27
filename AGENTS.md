@@ -1,14 +1,15 @@
 # AGENTS.md — working on RyuMetal with an AI
 
-RyuMetal is a personal macOS media player (M4 Mac mini + LG C3 OLED),
-directed by its owner Ryu, who has almost no coding knowledge and
-judges everything by eye test and trade-off. Code is written with AI.
+RyuMetal is a personal macOS media player for Apple Silicon Macs
+driving high-refresh HDR displays. Development is AI-assisted and
+directed by eye test and trade-off rather than code review.
 This file is for any AI (or human) picking the project up.
 
 ## Shape of the code
 
 - Single file by design: `Sources/RyuMetal/main.swift` (~11k lines).
-  Do not split it into modules unless Ryu asks. Search is the map.
+  Do not split it into modules without maintainer approval.
+  Search is the map.
 - Swift + FFmpeg (Homebrew) + Metal/VideoToolbox. Build:
   `./make-app.sh` produces `~/Desktop/RyuMetal.app`.
   `swift build -c release` alone is the compile check (~15s warm,
@@ -21,21 +22,21 @@ This file is for any AI (or human) picking the project up.
 
 - **The eye beats the stats.** "0 dropped frames" once hid visible
   stutter. Never claim motion/picture quality from counters alone;
-  Ryu's watching is the verdict.
+  watching real content is the verdict.
 - **Root fix over workaround.** If a workaround is shipped, label
-  it as one in code and README. Ryu rejects silent workarounds.
+  it as one in code and README. Silent workarounds are rejected.
 - **Plain-words UI.** Every label/readout must explain itself at
-  the moment of use (verdict + action), because the owner will
-  forget what raw format names mean. Stats lines are sectioned,
-  short lines grouped, long lines split, never clipped.
+  the moment of use (verdict + action), not rely on the user
+  remembering what raw format names mean. Stats lines are
+  sectioned, short lines grouped, long lines split, never clipped.
 - **Standard Mac behavior.** Red button hides window + pauses,
   app stays in Dock, Dock click restores + resumes, Cmd-Q quits.
   Fullscreen red hides in one step. Standard menu bar exists.
   Do not reintroduce quit-on-close or window-revival hacks;
   the window never actually closes (orderOut), because reviving
   a closed MTKView froze the picture twice.
-- **Mouse-only.** Owner has no physical keyboard at the Mac.
-  Every action needs a clickable control; shortcuts are extras.
+- **Mouse-first controls.** Every action needs a clickable
+  control; keyboard shortcuts are extras, never the only path.
 - **Quality buttons collapse.** The Quality toggle is anchored
   before Stats and expands left; group hidden by default.
 
@@ -63,9 +64,8 @@ This file is for any AI (or human) picking the project up.
 - One change per build/test cycle; state success/failure before
   the test. Two failed hypotheses → stop and rethink, no third
   variant of the same mechanism.
-- Compile-check before asking Ryu to test; if uncompiled, say so.
+- Compile-check before asking for a manual test; if uncompiled,
+  say so plainly.
 - Update README in the same change as behavior. Honest limits
   stay in README (no Atmos passthrough, MMR reshaping identity,
   etc.).
-- Ryu runs the Terminal paste himself each cycle. That is his
-  hand on the build, not friction to automate away.
