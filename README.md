@@ -55,7 +55,9 @@ and HDR tone mapping, and are presented at up to 120 fps.
 - Chapters (menu + seek-bar ticks), seek-bar **scene thumbnails**,
   history, per-file resume (position, volume, speed, tracks, all
   picture settings), auto-play next episode in folder, screenshots.
-- Playback stats overlay with per-pass GPU timing.
+- Playback stats overlay: grouped sections (FILE / PLAYBACK /
+  QUALITY / OUTPUT / AUDIO / PERFORMANCE), one fact per line,
+  aligned labels, text wraps — nothing cut off. Per-pass GPU timing.
 - Display-sleep prevention while playing; draw rate caps when
   paused/static.
 
@@ -63,13 +65,23 @@ and HDR tone mapping, and are presented at up to 120 fps.
 - Click: pause/resume · Double-click or right-click: fullscreen
 - Scroll: volume · Shift+scroll: seek · Middle-click: post profile
 - On-screen bar: seek, chapters, history, audio/subtitle/speed menus,
-  scaler, smoothing, post, HDR/EDR, motion blur, template, stats.
-  Right-click the HDR button cycles SDR→HDR expansion.
+  stats, screenshot, fullscreen. The quality buttons (scaler,
+  smoothing, post, HDR/EDR, motion blur, template, graph, governor)
+  are hidden by default behind the "Quality ◂" button (anchored
+  just before Stats, never moves) — click it and they expand to
+  its left; click again to collapse. Right-click the HDR button cycles SDR→HDR
+  expansion.
 - Red button closes the window but the app stays running in the
   Dock (standard Mac behavior); playback pauses while hidden.
   Clicking the Dock icon brings the window back and resumes
-  playing from the same spot if it was playing. Quit with Cmd-Q
+  playing from the same spot if it was playing. From fullscreen
+  the red button hides in one step (no windowed flash) and the
+  Dock restore comes back windowed. Quit with Cmd-Q
   or Dock → Quit.
+- Standard menu bar: RyuMetal (About/Hide/Quit Cmd-Q), File
+  (Open Cmd-O, Close Window Cmd-W = same hide as red button),
+  Playback (Play/Pause, Full Screen Ctrl-Cmd-F), Window
+  (Minimize Cmd-M, Zoom, Bring All to Front).
 
 ## Requirements
 

@@ -2839,10 +2839,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     func gpuPassesLine() -> String {
         gpuStatsLock.lock(); let stages = gpuStageMsAvg; gpuStatsLock.unlock()
         func v(_ k: String) -> Double { stages[k] ?? 0 }
-        return String(format: "GPU passes: scaler %.2f  warp %.2f  post %.2f  blur %.2f  prep %.2f ms",
+        return String(format: "GPU passes:  scaler %.2f  warp %.2f\n             post %.2f  blur %.2f  prep %.2f ms",
                       v("scaler"), v("warp"), v("post"), v("blur"), v("prep"))
     }
     func statsText() -> String {
+        // Readability layout (2026-12-27): grouped sections, one fact
+        // per line; short related pairs share a line (Ryu 2026-12-27).
+        // Aligned label column. Panel wraps, never clips.
+        func row(_ label: String, _ value: String) -> String {
+            let l = label + ":"
+            return l + String(repeating: " ", count: max(1, 13 - l.count)) + value
+        }
+        func cont(_ value: String) -> String {
+            String(repeating: " ", count: 13) + value
+        }
         let file = currentURL?.lastPathComponent ?? "-"
         let refresh = refreshInterval > 0 ? 1.0 / refreshInterval : 0
         let scalerName: String
@@ -2873,93 +2883,114 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let inW = curFrame?.width ?? scalerInW, inH = curFrame?.height ?? scalerInH
         _ = refreshEDRHeadroom()
-        var outputLine = edrActive
-            ? String(format: "Output: EDR rgba16Float extendedLinearSRGB headroom %.2fx", edrHeadroom)
-            : String(format: "Output: SDR bgra8%@ headroom %.2fx",
-                     edrEnabled ? " (EDR unavailable)" : "", edrHeadroom)
+        // OUTPUT section rows
+        var outputRows: [String] = []
+        outputRows.append(row("Output", edrActive
+            ? String(format: "EDR rgba16Float extendedLinearSRGB  headroom %.2fx", edrHeadroom)
+            : String(format: "SDR bgra8%@  headroom %.2fx",
+                     edrEnabled ? " (EDR unavailable)" : "", edrHeadroom)))
         if sdrExpansion != .off {
-            outputLine += sdrExpansionActive
-                ? String(format: "  SDR->HDR %@ peak %.2fx",
-                         sdrExpansion.label,
+            outputRows.append(row("SDR->HDR", sdrExpansionActive
+                ? String(format: "%@ peak %.2fx", sdrExpansion.label,
                          sdrExpansion.peak(headroom: edrHeadroom))
-                : "  SDR->HDR \(sdrExpansion.label) (inactive: \(curFrame?.isHDR == true ? "HDR source" : "EDR off"))"
+                : "\(sdrExpansion.label) (inactive: \(curFrame?.isHDR == true ? "HDR source" : "EDR off"))"))
         }
         // Plain-words verdict, not format names: future Ryu should not
         // need to remember what rgba16Float/bgra8 mean (2026-12-26).
-        // EDR on = float processing preserved to the display (the
-        // 12-bit HDMI mode then carries real intermediate values, so
-        // gradients stay smooth). EDR off = 8-bit output surface; a
-        // 12-bit HDMI mode only pads it. VT/RIFE generated frames are
-        // 8-bit even when real frames keep full source precision.
-        let precisionLine: String
         if !edrActive {
-            precisionLine = edrEnabled
-                ? "Precision: 8-BIT OUTPUT — EDR unavailable\n  check TV HDR mode / display headroom"
-                : "Precision: 8-BIT OUTPUT — turn EDR on\n  smoother gradients; HDMI bit depth only pads this"
+            outputRows.append(row("Precision", edrEnabled
+                ? "8-BIT OUTPUT — EDR unavailable; check TV HDR mode / headroom"
+                : "8-BIT OUTPUT — turn EDR on; smoother gradients"))
         } else if smoothMode == .vt || smoothMode == .rife {
-            precisionLine = "Precision: MOSTLY FULL — nothing to change\n  \(smoothMode.name) generated frames 8-bit (dithered input)"
+            outputRows.append(row("Precision", "MOSTLY FULL — nothing to change (\(smoothMode.name) gen frames 8-bit, dithered)"))
         } else {
-            precisionLine = "Precision: FULL — nothing to change\n  float processing preserved to display, smooth gradients"
+            outputRows.append(row("Precision", "FULL — nothing to change (float to display, smooth gradients)"))
         }
-        outputLine += "\n" + precisionLine
+        // QUALITY tail rows (effects/template/governor/graph)
         thumbLock.lock(); let thumbReady = thumbImages.count
         let thumbTotal = thumbSlotCount; thumbLock.unlock()
-        outputLine += "\nEffects: MotionBlur \(effectiveMotionBlur.label)\(governorEnabled && governorLevel >= 1 && motionBlur != .off ? " (governor, pref \(motionBlur.label))" : "")  Thumbs \(thumbReady)/\(thumbTotal)"
+        var qualityTail: [String] = []
+        qualityTail.append(row("Blur", "\(effectiveMotionBlur.label)\(governorEnabled && governorLevel >= 1 && motionBlur != .off ? " (governor, pref \(motionBlur.label))" : "")  Thumbs \(thumbReady)/\(thumbTotal)"))
+        let templateText = "\(templateMode.label)\(appliedTemplateName.isEmpty ? "" : " -> \(appliedTemplateName)")\(templatePending ? " (pending)" : "")"
         gpuStatsLock.lock(); let govGPU = gpuMsAvg; gpuStatsLock.unlock()
-        outputLine += governorEnabled
-            ? String(format: "\nGovernor: On L%d/3 budget %.1fms GPU %.2fms%@ — %@",
-                     governorLevel, governorBudgetMs, govGPU,
-                     governorLevel > 0 ? " (\(governorStageName(governorLevel)))" : "",
-                     govMissedFrac > 0.02
-                        ? String(format: "missing vsync %.0f%%, will degrade quality to recover fps",
-                                 govMissedFrac * 100)
-                        : "holding vsync, full quality kept")
-            : "\nGovernor: Off"
-        outputLine += "\nTemplate: \(templateMode.label)\(appliedTemplateName.isEmpty ? "" : " -> \(appliedTemplateName)")\(templatePending ? " (pending)" : "")"
-        outputLine += "\n" + frameGraph.statsLine(enabled: graphEnabled)
-        var lines: [String] = ["File: \(file)"]
+        if governorEnabled {
+            qualityTail.append(row("Governor", String(
+                format: "On L%d/3%@  budget %.1f ms  GPU %.2f ms",
+                governorLevel,
+                governorLevel > 0 ? " (\(governorStageName(governorLevel)))" : "",
+                governorBudgetMs, govGPU)))
+            qualityTail[qualityTail.count - 1] += govMissedFrac > 0.02
+                ? String(format: " — missing vsync %.0f%%, will degrade to recover fps",
+                         govMissedFrac * 100)
+                : " — holding vsync, full quality kept"
+        } else {
+            qualityTail.append(row("Governor", "Off"))
+        }
+        for gl in frameGraph.statsLine(enabled: graphEnabled).split(separator: "\n") {
+            var s = String(gl)
+            if s.hasPrefix("Graph ms: ") {
+                let rest = String(s.dropFirst("Graph ms: ".count))
+                if let r = rest.range(of: " | pool ") {
+                    qualityTail.append(row("Graph ms", String(rest[..<r.lowerBound]) + "  pool " + String(rest[r.upperBound...])))
+                } else {
+                    qualityTail.append(row("Graph ms", rest))
+                }
+            } else if s.hasPrefix("Graph: ") {
+                s = String(s.dropFirst("Graph: ".count))
+                qualityTail.append(row("Graph", s))
+            } else {
+                qualityTail.append(cont(s))
+            }
+        }
+        func section(_ title: String, _ rows: [String]) -> String {
+            ([title] + rows).joined(separator: "\n")
+        }
+        var sections: [String] = []
         if let player {
             let st = player.statsSnapshot()
             let fps = st.fps > 0 ? String(format: "%.3f fps", st.fps) : "- fps"
             let br = st.bitrate > 0 ? String(format: "%.1f Mb/s", Double(st.bitrate) / 1_000_000) : "- Mb/s"
-            lines.append("Video: \(st.videoCodec) \(st.width)x\(st.height) \(fps) \(br)")
-            lines.append("Decoder: \(st.hardwareDecode ? "VideoToolbox (hw\(st.zeroCopy ? ", zero-copy" : ", copy"))" : "Software")")
-            lines.append(String(format: "Display: %.1f Hz  Draw: %.1f fps", refresh, drawFPS))
+            let avText = curFrame.map { String(format: "  A/V %+.0f ms", ($0.pts - player.clock()) * 1000) } ?? ""
+            sections.append(section("FILE", [
+                row("File", file),
+                row("Video", "\(st.videoCodec) \(st.width)x\(st.height)  \(fps)  \(br)"),
+                row("Decoder", (st.hardwareDecode
+                    ? "VideoToolbox (hw\(st.zeroCopy ? ", zero-copy" : ", copy"))"
+                    : "Software") + avText),
+            ]))
+            var play: [String] = [
+                row("Display", String(format: "%.1f Hz  Draw %.1f fps", refresh, drawFPS)),
+            ]
             gpuStatsLock.lock(); let intervals = presentedIntervals; gpuStatsLock.unlock()
             if intervals.count >= 30 {
                 let sorted = intervals.sorted()
                 let p50 = sorted[sorted.count / 2]
                 let p99 = sorted[min(sorted.count - 1,
                                      Int(Double(sorted.count) * 0.99))]
-                lines.append(String(
-                    format: "Frame time: p50 %.2f  p99 %.2f  max %.2f ms (last %d)",
-                    p50, p99, sorted.last ?? 0, sorted.count))
+                play.append(row("Frame time", String(
+                    format: "p50 %.2f  p99 %.2f  max %.2f ms (last %d)", p50, p99, sorted.last ?? 0, sorted.count)))
             }
-            lines.append(String(format: "Frames: dropped %d  late %d  queue %d/%d  buffer %.2fs",
-                                droppedFrames, lateFrames,
-                                st.queueDepth, st.queueCap, st.bufferSeconds))
-            if let c = curFrame {
-                lines.append(String(format: "A/V offset: %+.0f ms (video-audio)",
-                                    (c.pts - player.clock()) * 1000))
-            }
-            lines.append("Scaler: \(scalerName)\(rootPathActive ? " (cached)" : "") \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)")
-            let smoothName = smoothMode.name
+            play.append(row("Frames", String(format: "dropped %d  late %d  queue %d/%d  buffer %.2f s",
+                                            droppedFrames, lateFrames, st.queueDepth, st.queueCap, st.bufferSeconds)))
+            sections.append(section("PLAYBACK", play))
+            var quality: [String] = [
+                row("Scaler", "\(scalerName)\(rootPathActive ? " (cached)" : "")  \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)"),
+            ]
             if smoothMode == .flow {
                 flowLock.lock(); let avg = flowMsAvg; flowLock.unlock()
-                lines.append(String(format: "Smooth: Flow (flow avg %.1f ms)", avg))
+                quality.append(row("Smooth", String(format: "Flow (flow avg %.1f ms)", avg)))
             } else if smoothMode == .vt {
                 genLock.lock()
                 let avg = vtMsAvg, prep = vtPrepMsAvg, proc = vtProcessMsAvg
                 let prepSrc = vtPrepSource
                 genLock.unlock()
                 let fmt = vtSessionFormat == 0 ? "-" : Player.fourCC(vtSessionFormat)
-                var line = String(
-                    format: "Smooth: VT (avg %.1f ms = prep %.1f %@ + process %.1f, %@",
-                    avg, prep, prepSrc.isEmpty ? "" : prepSrc, proc, fmt)
-                if !vtInputLabel.isEmpty { line += ", \(vtInputLabel)" }
-                line += ")"
-                if !vtFallbackReason.isEmpty { line += " fallback Blend: \(vtFallbackReason)" }
-                lines.append(line)
+                quality.append(row("Smooth", String(format: "VT avg %.1f ms = prep %.1f %@ + process %.1f ms  %@%@",
+                                           avg, prep, prepSrc, proc, fmt,
+                                           vtInputLabel.isEmpty ? "" : "  \(vtInputLabel)")))
+                if !vtFallbackReason.isEmpty {
+                    quality.append(cont("fallback Blend: \(vtFallbackReason)"))
+                }
                 genLock.lock()
                 let hits = genHitCount, misses = genMissCount
                 let cacheN = genCache.count, computingN = genComputingKeys.count
@@ -2967,50 +2998,63 @@ final class Renderer: NSObject, MTKViewDelegate {
                 genLock.unlock()
                 let total = hits + misses
                 let hitPct = total > 0 ? hits * 100 / total : 0
-                lines.append(String(
-                    format: "Gen frames: hit %d%% (%d/%d) cache %d computing %d pool %d \u{2014} %@",
-                    hitPct, hits, misses, cacheN, computingN, poolN,
-                    total == 0 ? "no generated draws yet"
-                        : hitPct >= 80 ? "VT keeping up"
-                        : "VT behind, Blend fallback on misses"))
+                quality.append(row("Gen frames", "hit \(hitPct)% (\(hits)/\(misses))  cache \(cacheN)  computing \(computingN)  pool \(poolN)"))
+                quality.append(cont(total == 0 ? "no generated draws yet"
+                    : hitPct >= 80 ? "VT keeping up"
+                    : "VT behind, Blend fallback on misses"))
             } else {
-                lines.append("Smooth: \(smoothName)")
+                quality.append(row("Smooth", smoothMode.name))
             }
-            lines.append("Post: \(postProfile.label)")
-            lines.append(outputLine)
+            quality.append(row("Post", "\(postProfile.label)  Template \(templateText)"))
+            quality += qualityTail
+            sections.append(section("QUALITY", quality))
+            var out = outputRows
             if player.isHDR {
                 let kind = player.dvProfile >= 0 ? "Dolby Vision P\(player.dvProfile)"
                     : player.isHLG ? "HLG" : "HDR10"
-                var hdr = String(format: "HDR: %@  peak %.0f nits", kind, Double(smoothedPeak))
+                out.append(row("HDR", String(format: "%@  peak %.0f nits",
+                                             kind, Double(smoothedPeak))))
                 if let dovi = curFrame?.dovi, dovi.hasRPU {
-                    hdr += String(format: "  trim s %.2f o %+.2f p %.2f sat %+.2f",
-                                  Double(smoothedTrim.slope), Double(smoothedTrim.offset),
-                                  Double(smoothedTrim.power), Double(dovi.trimSaturation))
+                    out.append(row("DV trim", String(
+                        format: "s %.2f  o %+.2f  p %.2f  sat %+.2f",
+                        Double(smoothedTrim.slope), Double(smoothedTrim.offset),
+                        Double(smoothedTrim.power), Double(dovi.trimSaturation))))
                 }
-                lines.append(hdr)
             } else {
-                lines.append("HDR: SDR")
+                out.append(row("HDR", "SDR"))
             }
+            sections.append(section("OUTPUT", out))
+            var audio: [String] = []
             if st.audioChannels > 0 {
-                lines.append("Audio: \(st.audioCodec) \(st.audioSampleRate) Hz \(st.audioChannels)ch -> stereo float32 \(st.audioOutputRate) Hz")
+                audio.append(row("Audio", "\(st.audioCodec) \(st.audioSampleRate) Hz \(st.audioChannels)ch -> stereo float32 \(st.audioOutputRate) Hz"))
             } else {
-                lines.append("Audio: \(st.audioCodec)")
+                audio.append(row("Audio", st.audioCodec))
             }
-            lines.append("Subs: \(st.subtitleLabel)")
+            audio.append(row("Subs", st.subtitleLabel))
+            sections.append(section("AUDIO", audio))
             gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
-            lines.append(String(format: "GPU: %.2f ms  Decode CPU: %.2f ms", gpuAvg, st.decodeMsAvg))
-            if !graphEnabled { lines.append(gpuPassesLine()) }
+            var perf = [row("GPU", String(format: "%.2f ms  Decode CPU %.2f ms", gpuAvg, st.decodeMsAvg))]
+            if !graphEnabled { perf.append(gpuPassesLine()) }
+            sections.append(section("PERFORMANCE", perf))
         } else {
-            lines.append("Video: image \(inW)x\(inH)")
-            lines.append(String(format: "Display: %.1f Hz  Draw: %.1f fps", refresh, drawFPS))
-            lines.append("Scaler: \(scalerName) \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)")
-            lines.append("Post: \(postProfile.label)")
-            lines.append(outputLine)
+            sections.append(section("FILE", [
+                row("File", file),
+                row("Video", "image \(inW)x\(inH)"),
+            ]))
+            sections.append(section("PLAYBACK", [
+                row("Display", String(format: "%.1f Hz  Draw %.1f fps", refresh, drawFPS)),
+            ]))
+            sections.append(section("QUALITY", [
+                row("Scaler", "\(scalerName)  \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)"),
+                row("Post", "\(postProfile.label)  Template \(templateText)"),
+            ] + qualityTail))
+            sections.append(section("OUTPUT", outputRows))
             gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
-            lines.append(String(format: "GPU: %.2f ms", gpuAvg))
-            if !graphEnabled { lines.append(gpuPassesLine()) }
+            var perf = [row("GPU", String(format: "%.2f ms", gpuAvg))]
+            if !graphEnabled { perf.append(gpuPassesLine()) }
+            sections.append(section("PERFORMANCE", perf))
         }
-        return lines.joined(separator: "\n")
+        return sections.joined(separator: "\n\n")
     }
     func toggleScaler() -> String {
         if scalerBypass && !forceScalerBypass {
@@ -9729,6 +9773,11 @@ final class UIController: NSObject {
     let audioButton = NSButton(title: "Audio", target: nil, action: nil)
     let subtitleButton = NSButton(title: "Subs", target: nil, action: nil)
     let speedButton = NSButton(title: "1×", target: nil, action: nil)
+    // Quality group collapse: scaler..governor hidden by default.
+    // Toggle anchored at the group's right end (just before Stats)
+    // so it never moves; the group expands to its left.
+    let qualityButton = NSButton(title: "Quality ◂", target: nil, action: nil)
+    var qualityExpanded = false // default collapsed, not persisted
     let scalerButton = NSButton(title: "Temp", target: nil, action: nil)
     let smoothButton = SmoothButton(title: "Sm:Off", target: nil, action: nil)
     let postButton = NSButton(title: "Anime", target: nil, action: nil)
@@ -9818,12 +9867,15 @@ final class UIController: NSObject {
         nextChapterButton.target = self; nextChapterButton.action = #selector(nextChapter)
         nextButton.target = self; nextButton.action = #selector(nextEpisode)
         screenshotButton.target = self; screenshotButton.action = #selector(screenshot)
-        textButton(openButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(governorButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
+        textButton(openButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(qualityButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(governorButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
         playButton.target = self; playButton.action = #selector(togglePlay)
         audioButton.target = self; audioButton.action = #selector(showAudioMenu(_:))
         subtitleButton.target = self; subtitleButton.action = #selector(showSubtitleMenu(_:))
         speedButton.target = self; speedButton.action = #selector(showSpeedMenu(_:))
         fullscreenButton.target = self; fullscreenButton.action = #selector(toggleFullscreen)
+        qualityButton.target = self; qualityButton.action = #selector(toggleQuality)
+        qualityButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        qualityButton.toolTip = "Quality buttons (scaler, smooth, post, HDR, blur, template, graph, governor): click to show/hide"
         scalerButton.target = self; scalerButton.action = #selector(toggleScaler)
         scalerButton.toolTip = "Scaler: Temporal / Spatial / VT-SR"
         smoothButton.target = self; smoothButton.action = #selector(toggleSmooth)
@@ -9929,7 +9981,7 @@ final class UIController: NSObject {
         timeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timeLabel.lineBreakMode = .byTruncatingTail
         let row = NSStackView(views: [playButton, prevChapterButton, nextChapterButton, nextButton, openButton, timeLabel, spacer, volumeIcon, volumeSlider,
-                                      audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, graphButton, governorButton, statsButton, screenshotButton, fullscreenButton])
+                                      audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, graphButton, governorButton, qualityButton, statsButton, screenshotButton, fullscreenButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
@@ -9956,6 +10008,7 @@ final class UIController: NSObject {
             row.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -4),
         ])
         bar.onMouseActivity = { [weak self] in self?.showBar() }
+        applyQualityVisibility() // launch collapsed: Quality ◂
 
         // OSD, top-left like mpv
         osdLabel.font = NSFont.systemFont(ofSize: 18, weight: .semibold)
@@ -9970,11 +10023,12 @@ final class UIController: NSObject {
         osdLabel.translatesAutoresizingMaskIntoConstraints = false
 
         // Playback statistics panel, top-right (Stats button toggles)
-        statsLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        statsLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         statsLabel.textColor = .white
         statsLabel.drawsBackground = false
         statsLabel.maximumNumberOfLines = 0
-        statsLabel.lineBreakMode = .byClipping
+        statsLabel.lineBreakMode = .byWordWrapping
+        statsLabel.cell?.wraps = true
         statsLabel.translatesAutoresizingMaskIntoConstraints = false
         statsPanel.wantsLayer = true
         statsPanel.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
@@ -10041,7 +10095,8 @@ final class UIController: NSObject {
             statsPanel.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
             statsPanel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
             statsPanel.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 12),
-            statsPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 450),
+            statsPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 720),
+            statsPanel.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, multiplier: 0.6),
         ])
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.tick()
@@ -10294,6 +10349,20 @@ final class UIController: NSObject {
         showOSD((renderer.player?.isPaused ?? false) ? "Paused" : "Playing")
         showBar()
         tick()
+    }
+    // NSStackView collapses hidden arranged views' space, so the
+    // spacer absorbs it; tick title updates on hidden buttons are
+    // harmless and keep labels current for when expanded.
+    func applyQualityVisibility() {
+        let group = [scalerButton, smoothButton, postButton, hdrButton,
+                     blurButton, templateButton, graphButton, governorButton]
+        for b in group { b.isHidden = !qualityExpanded }
+        qualityButton.title = qualityExpanded ? "Quality ▾" : "Quality ◂"
+    }
+    @objc func toggleQuality() {
+        qualityExpanded.toggle()
+        applyQualityVisibility()
+        showBar()
     }
     @objc func toggleScaler() {
         showOSD(renderer.toggleScaler())
@@ -10740,6 +10809,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var window: NSWindow?
     weak var view: PlayerView?
     weak var renderer: Renderer?
+    weak var ui: UIController?
+
+
+    // Standard menu bar actions (2026-12-27). Custom ones live
+    // here; standard selectors (hide:, terminate:, performClose:,
+    // performMiniaturize:, toggleFullScreen:...) go through the
+    // responder chain with no target.
+    @objc func showAboutPanel(_ sender: Any?) {
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [
+            .applicationName: "RyuMetal"
+        ]
+        if let v = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            options[.applicationVersion] = v
+        }
+        if let b = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleVersion") as? String {
+            options[.version] = b
+        }
+        NSApp.orderFrontStandardAboutPanel(options: options)
+        NSApp.activate()
+    }
+
+    @objc func openDocumentMenu(_ sender: Any?) {
+        // File > Open: un-hide first so the sheet has a window.
+        restoreWindow(NSApp)
+        ui?.showOpenPanel()
+    }
+
+    @objc func togglePlayPauseMenu(_ sender: Any?) {
+        // No keyboard shortcut on this item: Space already toggles
+        // via the view key handler, a menu equivalent would
+        // double-toggle.
+        renderer?.player?.togglePause()
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(
         _ sender: NSApplication) -> Bool { false }
@@ -10749,16 +10853,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false // hide, never close
     }
 
+    var pendingHideAfterFullScreenExit = false
+
     func hideWindow() {
         guard let window, let renderer else { return }
-        if window.styleMask.contains(.fullScreen) {
-            // Leave fullscreen first, then hide once it settles.
-            window.toggleFullScreen(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                self?.hideWindow()
-            }
-            return
-        }
         if let p = renderer.player, !p.isPaused, !p.isEnded {
             wasPlayingBeforeHide = true
             p.togglePause() // audio stops while hidden
@@ -10766,12 +10864,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             wasPlayingBeforeHide = false
         }
         renderer.saveState()
+        if window.styleMask.contains(.fullScreen) {
+            // One-step hide from fullscreen (2026-12-27): picture
+            // vanishes instantly via alpha, fullscreen exits while
+            // invisible, orderOut lands in windowDidExitFullScreen.
+            // No visible windowed flash; Dock restore is windowed.
+            pendingHideAfterFullScreenExit = true
+            window.alphaValue = 0
+            window.toggleFullScreen(nil)
+            // Fallback if the exit notification never arrives.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.pendingHideAfterFullScreenExit,
+                      let window = self.window else { return }
+                self.pendingHideAfterFullScreenExit = false
+                window.orderOut(nil)
+                window.alphaValue = 1
+            }
+            return
+        }
         window.orderOut(nil)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard pendingHideAfterFullScreenExit, let window else { return }
+        pendingHideAfterFullScreenExit = false
+        window.orderOut(nil)
+        window.alphaValue = 1
     }
 
     func restoreWindow(_ sender: NSApplication) {
         guard let window else { return }
         if window.isMiniaturized { window.deminiaturize(nil) }
+        window.alphaValue = 1
         window.makeKeyAndOrderFront(nil)
         sender.activate()
         // Belt: restart the MTKView display link after orderOut.
@@ -10808,6 +10932,7 @@ let appDelegate = AppDelegate()
 appDelegate.window = window
 appDelegate.view = view
 appDelegate.renderer = renderer
+appDelegate.ui = ui
 app.delegate = appDelegate
 window.delegate = appDelegate
 if CommandLine.arguments.count > 1 {
@@ -10821,4 +10946,88 @@ if CommandLine.arguments.count > 1 {
         if renderer.currentURL == nil { ui.showOpenPanel() }
     }
 }
+
+// Standard macOS menu bar (2026-12-27, Ryu: "like other app").
+// Built in code before app.run(). No dead items: every entry
+// either uses a standard responder-chain selector or a real
+// AppDelegate action above. Play/Pause has no shortcut on
+// purpose (Space is handled by the view; a menu equivalent
+// would double-toggle).
+func installMainMenu(app: NSApplication, delegate: AppDelegate) {
+    func item(_ title: String, _ action: Selector?,
+              _ key: String = "",
+              mods: NSEvent.ModifierFlags = .command,
+              target: AnyObject? = nil) -> NSMenuItem {
+        let it = NSMenuItem(title: title, action: action,
+                            keyEquivalent: key)
+        it.keyEquivalentModifierMask = key.isEmpty ? [] : mods
+        it.target = target
+        return it
+    }
+    func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+        let menu = NSMenu(title: title)
+        items.forEach { menu.addItem($0) }
+        let holder = NSMenuItem(title: title, action: nil,
+                                keyEquivalent: "")
+        holder.submenu = menu
+        return holder
+    }
+
+    let appMenu = submenu("RyuMetal", [
+        item("About RyuMetal",
+             #selector(AppDelegate.showAboutPanel(_:)),
+             target: delegate),
+        .separator(),
+        item("Hide RyuMetal", #selector(NSApplication.hide(_:)), "h"),
+        item("Hide Others",
+             #selector(NSApplication.hideOtherApplications(_:)),
+             "h", mods: [.command, .option]),
+        item("Show All",
+             #selector(NSApplication.unhideAllApplications(_:))),
+        .separator(),
+        item("Quit RyuMetal",
+             #selector(NSApplication.terminate(_:)), "q"),
+    ])
+
+    let fileMenu = submenu("File", [
+        item("Open\u{2026}",
+             #selector(AppDelegate.openDocumentMenu(_:)), "o",
+             target: delegate),
+        .separator(),
+        // performClose: routes through windowShouldClose, so
+        // Cmd-W hides exactly like the red button.
+        item("Close Window", #selector(NSWindow.performClose(_:)), "w"),
+    ])
+
+    let playbackMenu = submenu("Playback", [
+        item("Play/Pause",
+             #selector(AppDelegate.togglePlayPauseMenu(_:)),
+             target: delegate),
+        item("Full Screen", #selector(NSWindow.toggleFullScreen(_:)),
+             "f", mods: [.command, .control]),
+    ])
+
+    let windowMenu = submenu("Window", [
+        item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
+        item("Zoom", #selector(NSWindow.performZoom(_:))),
+        .separator(),
+        item("Bring All to Front",
+             #selector(NSApplication.arrangeInFront(_:))),
+    ])
+
+    let mainMenu = NSMenu()
+    [appMenu, fileMenu, playbackMenu, windowMenu]
+        .forEach { mainMenu.addItem($0) }
+    app.mainMenu = mainMenu
+    app.windowsMenu = windowMenu.submenu
+    // Services submenu inside the app menu, standard placement.
+    let services = NSMenu(title: "Services")
+    let servicesItem = NSMenuItem(title: "Services", action: nil,
+                                  keyEquivalent: "")
+    servicesItem.submenu = services
+    appMenu.submenu?.insertItem(servicesItem, at: 2)
+    appMenu.submenu?.insertItem(.separator(), at: 3)
+    app.servicesMenu = services
+}
+installMainMenu(app: app, delegate: appDelegate)
 app.run()
