@@ -49,6 +49,12 @@ and HDR tone mapping, and are presented at up to 120 fps.
 - Any container/codec FFmpeg reads (MKV, MP4, …), still images too.
 - Audio: float32 stereo at native sample rate (up to 192 kHz),
   explicit 5.1/7.1 downmix, AVAudioEngine clock as master.
+  Switching output device mid-playback (HDMI/speakers/Bluetooth)
+  rebuilds the engine and resyncs at the same position. The "Out"
+  button next to the volume slider lists output devices and
+  switches RyuMetal's own output only — the system default and
+  other apps are untouched. The choice is remembered by device;
+  "System Default" in the menu clears it.
   (No Atmos object rendering or bitstream passthrough.)
 - Subtitles: embedded text tracks (SRT/ASS/mov_text), Japanese-first
   track selection, delay adjustment, external subtitle files.
@@ -116,7 +122,8 @@ Launch with no file to get an open-file dialog, or drag-and-drop a
 file onto the window/app.
 
 State (resume positions, templates, history) lives in
-`~/.config/ryumetal/state.json`. An optional RIFE model can be placed
+`~/.config/ryumetal/state.json` (schema-versioned; a corrupt or
+newer-schema file is backed up to `state.json.bak`, not discarded). An optional RIFE model can be placed
 at `~/Library/Application Support/RyuMetal/RIFE.mlpackage`.
 
 ## Notes / limitations

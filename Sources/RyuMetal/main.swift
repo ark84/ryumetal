@@ -1,6 +1,8 @@
 import AppKit
 import Accelerate
 import AVFoundation
+import CoreAudio
+import AudioUnit
 import Metal
 import MetalKit
 import MetalFX
@@ -179,12 +181,15 @@ struct FileState: Codable {
     // Quality governor opt-out (meaningful on "__global__" only).
     // Default on: GPU budget 7.5ms at 120Hz, stepwise degrade.
     var governorEnabled: Bool = true
+    // Per-player audio output override by device UID (meaningful on
+    // "__global__" only; nil = follow system default output).
+    var audioOutputDeviceUID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case position, duration, volume, speed, smooth, scaler
         case postProfile, post // legacy Bool
         case audioTrack, subtitleTrack, statsEnabled, edrEnabled, sdrExpansion, motionBlur, subtitleDelay, lastPlayed
-        case settingsSaved, templateMode, animeTemplate, hdrTemplate, customTemplate, graphEnabled, governorEnabled
+        case settingsSaved, templateMode, animeTemplate, hdrTemplate, customTemplate, graphEnabled, governorEnabled, audioOutputDeviceUID
     }
     init(position: Double = 0, duration: Double = 0, volume: Float = 1, speed: Float = 1,
          smooth: String = "off", scaler: String = "temporal", postProfile: String = "anime",
@@ -232,6 +237,7 @@ struct FileState: Codable {
         customTemplate = try c.decodeIfPresent(TemplateSettings.self, forKey: .customTemplate)
         graphEnabled = try c.decodeIfPresent(Bool.self, forKey: .graphEnabled) ?? false
         governorEnabled = try c.decodeIfPresent(Bool.self, forKey: .governorEnabled) ?? true
+        audioOutputDeviceUID = try c.decodeIfPresent(String.self, forKey: .audioOutputDeviceUID)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -257,24 +263,64 @@ struct FileState: Codable {
         try c.encodeIfPresent(customTemplate, forKey: .customTemplate)
         try c.encode(graphEnabled, forKey: .graphEnabled)
         try c.encode(governorEnabled, forKey: .governorEnabled)
+        try c.encodeIfPresent(audioOutputDeviceUID, forKey: .audioOutputDeviceUID)
     }
 }
 enum StateStore {
+    // Schema v1 (legacy): bare [String: FileState] dictionary, no
+    // version field. Schema v2: {"schemaVersion":2,"entries":{...}}.
+    // A corrupt file, or one written by a newer schema than this
+    // build understands, is backed up to state.json.bak and state
+    // starts fresh — never silently discarded/overwritten.
+    static let schemaVersion = 2
+    private struct Wrapper: Codable {
+        var schemaVersion: Int
+        var entries: [String: FileState]
+    }
+    private struct VersionProbe: Decodable { var schemaVersion: Int? }
+    private static let ioLock = NSLock()
+    private static var lastBackedUp: Data? = nil // avoid re-copying same bad file on every load()
     static var url: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/ryumetal/state.json")
     }
+    private static func backupBadFile(_ data: Data, reason: String) {
+        if lastBackedUp == data { return }
+        lastBackedUp = data
+        let bak = url.appendingPathExtension("bak")
+        if (try? Data(contentsOf: bak)) != data {
+            try? data.write(to: bak, options: .atomic)
+        }
+        print("RyuMetal state.json \(reason); backed up to state.json.bak, starting fresh")
+        fflush(stdout)
+    }
     static func load() -> [String: FileState] {
-        guard let data = try? Data(contentsOf: url),
-              let dict = try? JSONDecoder().decode([String: FileState].self, from: data)
-        else { return [:] }
-        return dict
+        ioLock.lock(); defer { ioLock.unlock() }
+        guard let data = try? Data(contentsOf: url) else { return [:] } // no file yet: fresh, nothing to back up
+        if let probe = try? JSONDecoder().decode(VersionProbe.self, from: data),
+           let version = probe.schemaVersion {
+            guard version >= 1, version <= schemaVersion,
+                  let wrapper = try? JSONDecoder().decode(Wrapper.self, from: data)
+            else {
+                backupBadFile(data, reason: "has unsupported schemaVersion \(version) (this build: \(schemaVersion)) or is corrupt")
+                return [:]
+            }
+            return wrapper.entries
+        }
+        // No version field: legacy v1 bare dictionary.
+        if let dict = try? JSONDecoder().decode([String: FileState].self, from: data) {
+            return dict
+        }
+        backupBadFile(data, reason: "is corrupt/unreadable")
+        return [:]
     }
     static func save(_ dict: [String: FileState]) {
+        ioLock.lock(); defer { ioLock.unlock() }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(dict) { try? data.write(to: url, options: .atomic) }
+        let wrapper = Wrapper(schemaVersion: schemaVersion, entries: dict)
+        if let data = try? enc.encode(wrapper) { try? data.write(to: url, options: .atomic) }
     }
 }
 
@@ -353,6 +399,19 @@ final class Player {
     var wallStart = Date()
     var wallBasePTS: Double = 0
     var hasAudio = false
+    // Audio-device change handling (main thread only): observer token,
+    // coalescing work item (a switch often posts 2+ notifications),
+    // and the media time captured at the first notification.
+    var configChangeObserver: NSObjectProtocol? = nil
+    var configChangeWork: DispatchWorkItem? = nil
+    var configChangeResumeTime: Double? = nil
+    // Per-player output override (main thread only): device UID, nil =
+    // system default. Setting the output unit's device can itself post
+    // AVAudioEngineConfigurationChange; suppress those self-triggered
+    // notifications briefly so our own rebuild is not done twice.
+    var preferredOutputDeviceUID: String? = nil
+    var appliedOutputDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    var suppressConfigChangeUntil = Date.distantPast
     var threadDone = DispatchSemaphore(value: 0)
 
     var preferredAudioTrack: Int? = nil
@@ -458,7 +517,10 @@ final class Player {
             node.pause()
         } else {
             wallStart = Date()
-            if hasAudio { node.play() }
+            if hasAudio {
+                if !engine.isRunning { engine.prepare(); try? engine.start() }
+                node.play()
+            }
         }
         lock.lock(); lock.broadcast(); lock.unlock()
     }
@@ -598,20 +660,199 @@ final class Player {
     }
 
     func stop() {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
+        configChangeWork?.cancel(); configChangeWork = nil
         lock.lock(); stopFlag = true; lock.broadcast(); lock.unlock()
         node.stop()
         engine.stop()
         _ = threadDone.wait(timeout: .now() + 3)
     }
 
+    // MARK: per-player audio output device
+    // The Out button sets the device on this engine's output unit
+    // only (kAudioOutputUnitProperty_CurrentDevice); the system
+    // default output is never changed, so other apps are unaffected.
+    static func coreAudioAddress(_ selector: AudioObjectPropertySelector)
+        -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector,
+                                   mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+    static func systemDefaultOutputID() -> AudioObjectID {
+        var id = AudioObjectID(kAudioObjectUnknown)
+        var addr = coreAudioAddress(kAudioHardwarePropertyDefaultOutputDevice)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+                                       &addr, 0, nil, &size, &id)
+        return id
+    }
+    static func deviceUID(_ id: AudioObjectID) -> String? {
+        var addr = coreAudioAddress(kAudioDevicePropertyDeviceUID)
+        var cf: Unmanaged<CFString>? = nil
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &cf) == noErr,
+              let cf else { return nil }
+        return cf.takeRetainedValue() as String
+    }
+    static func deviceID(forUID uid: String) -> AudioObjectID? {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var addr = coreAudioAddress(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr,
+              size > 0 else { return nil }
+        var ids = [AudioObjectID](repeating: 0,
+            count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr
+        else { return nil }
+        return ids.first { deviceUID($0) == uid }
+    }
+    /// Set device on the output unit. Engine must be stopped.
+    /// Returns noErr on success.
+    @discardableResult
+    func applyOutputDevice(id: AudioObjectID) -> OSStatus {
+        guard id != AudioObjectID(kAudioObjectUnknown),
+              let unit = engine.outputNode.audioUnit else {
+            return kAudioHardwareBadObjectError
+        }
+        if id == appliedOutputDeviceID { return noErr } // already set on unit; re-setting can stall engine start
+        suppressConfigChangeUntil = Date().addingTimeInterval(1.5)
+        var deviceID = id
+        let status = AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global, 0, &deviceID,
+            UInt32(MemoryLayout<AudioObjectID>.size))
+        if status == noErr { appliedOutputDeviceID = id }
+        return status
+    }
+    /// Apply the persisted override if that device still exists,
+    /// else the current system default (override kept for replug).
+    @discardableResult
+    func applyPreferredOutputDevice() -> OSStatus {
+        if let uid = preferredOutputDeviceUID {
+            if let id = Self.deviceID(forUID: uid) {
+                return applyOutputDevice(id: id)
+            }
+            print("RyuMetal audio output device \(uid) not present; using system default")
+            fflush(stdout)
+        }
+        return applyOutputDevice(id: Self.systemDefaultOutputID())
+    }
+    /// Reconnect graph, restart engine, resync if playing. Engine
+    /// stopped and output device already applied by the caller.
+    func reconnectEngineAndResync(resumeTime: Double, wasPlaying: Bool) {
+        suppressConfigChangeUntil = Date().addingTimeInterval(1.5)
+        engine.disconnectNodeOutput(node)
+        engine.disconnectNodeOutput(timePitch)
+        engine.connect(node, to: timePitch, format: audioFormat)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: audioFormat)
+        timePitch.rate = currentSpeed
+        node.volume = volume
+        engine.prepare()
+        try? engine.start()
+        if wasPlaying && hasAudio && audioBasePTS != nil {
+            wallBasePTS = resumeTime
+            wallStart = Date()
+            seek(to: resumeTime)
+        } else if !wasPlaying {
+            node.pause() // stay paused; engine ready for resume
+        }
+    }
+    /// Switch this player's output only. uid nil = System Default
+    /// (clears the override; follows future system changes via the
+    /// config-change handler re-applying the then-current default).
+    /// Main thread. Returns false (and restores the old device) on
+    /// failure. Other apps / system default are untouched.
+    @discardableResult
+    func switchOutputDevice(uid: String?, id: AudioObjectID?) -> Bool {
+        let resumeTime = clock()
+        let wasPlaying = !isPaused && !isEnded
+        let oldUID = preferredOutputDeviceUID
+        configChangeWork?.cancel(); configChangeWork = nil
+        configChangeResumeTime = nil
+        node.stop()
+        if engine.isRunning { engine.stop() }
+        let target = id ?? Self.systemDefaultOutputID()
+        let status = applyOutputDevice(id: target)
+        if status != noErr {
+            print("RyuMetal: per-player audio output switch failed, status \(status); restoring previous device")
+            fflush(stdout)
+            preferredOutputDeviceUID = oldUID
+            _ = applyPreferredOutputDevice()
+            reconnectEngineAndResync(resumeTime: resumeTime, wasPlaying: wasPlaying)
+            return false
+        }
+        preferredOutputDeviceUID = uid
+        print("RyuMetal audio output (player only) -> \(uid ?? "system default") playing=\(wasPlaying) resume=\(resumeTime)s")
+        fflush(stdout)
+        reconnectEngineAndResync(resumeTime: resumeTime, wasPlaying: wasPlaying)
+        return true
+    }
+
+    // Output device changed externally (HDMI unplug/replug, system
+    // default switched, Bluetooth): AVAudioEngine stops itself and
+    // scheduled buffers / node sampleTime can no longer be trusted,
+    // so the audio-master clock would stall or jump. Rebuild the
+    // graph (re-applying our per-player override, or the new system
+    // default when following it) and, if playing, resync by seeking
+    // to the media time captured when the change began. If paused,
+    // just rebuild/prepare. Notifications are coalesced (0.35s)
+    // because one switch commonly posts several, and self-triggered
+    // ones from our own device set / rebuild are suppressed.
+    func handleAudioConfigChange() {
+        // Notification is delivered on main (queue: .main below).
+        if Date() < suppressConfigChangeUntil { return }
+        if configChangeResumeTime == nil { configChangeResumeTime = clock() }
+        configChangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if Date() < self.suppressConfigChangeUntil {
+                self.configChangeResumeTime = nil
+                self.configChangeWork = nil
+                return
+            }
+            let resumeTime = self.configChangeResumeTime ?? self.clock()
+            self.configChangeResumeTime = nil
+            self.configChangeWork = nil
+            self.lock.lock(); let stopped = self.stopFlag; self.lock.unlock()
+            if stopped { return }
+            let wasPlaying = !self.isPaused && !self.isEnded
+            self.node.stop()
+            if self.engine.isRunning { self.engine.stop() }
+            _ = self.applyPreferredOutputDevice()
+            print("RyuMetal audio device changed: engine rebuilt, playing=\(wasPlaying) resume=\(resumeTime)s")
+            fflush(stdout)
+            self.reconnectEngineAndResync(resumeTime: resumeTime, wasPlaying: wasPlaying)
+        }
+        configChangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
     func start() {
+        if configChangeObserver == nil {
+            configChangeObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: engine,
+                queue: .main) { [weak self] _ in self?.handleAudioConfigChange() }
+        }
+        print("RyuMetal player start: attaching audio graph"); fflush(stdout)
         engine.attach(node)
         engine.attach(timePitch)
         timePitch.rate = speed
         engine.connect(node, to: timePitch, format: audioFormat)
         engine.connect(timePitch, to: engine.mainMixerNode, format: audioFormat)
+        // Apply override only when one is set: touching the output
+        // unit's device on every file open (even to the system
+        // default) hung file picking. Graph connected first.
+        if preferredOutputDeviceUID != nil {
+            print("RyuMetal player start: applying output override \(preferredOutputDeviceUID!)"); fflush(stdout)
+            _ = applyPreferredOutputDevice()
+        }
         engineConfigured = true
+        print("RyuMetal player start: starting engine"); fflush(stdout)
         try? engine.start()
+        print("RyuMetal player start: engine started"); fflush(stdout)
         wallStart = Date()
         let t = Thread { [self] in decodeLoop(); threadDone.signal() }
         t.stackSize = 1 << 20
@@ -709,8 +950,10 @@ final class Player {
         let apply = { [self] in
             if engineConfigured && audioOutputRate == Double(rate) { return }
             let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2)!
+            suppressConfigChangeUntil = Date().addingTimeInterval(1.5)
             node.stop()
             if engine.isRunning { engine.stop() }
+            if preferredOutputDeviceUID != nil { _ = applyPreferredOutputDevice() }
             engine.disconnectNodeOutput(node)
             engine.disconnectNodeOutput(timePitch)
             audioFormat = fmt
@@ -2609,6 +2852,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // per-file state. The 4K cap and per-file restores do NOT update it. nil = never chosen -> new files Blend
     // (safer than Flow on live action: no warp flicker).
     var globalSmoothDefault: SmoothMode? = nil
+    var audioOutputDeviceUID: String? = nil // per-player output override, nil = system default
     var smoothName: String { smoothMode.name }
     var smoothButtonTitle: String { "Sm:\(smoothName)" }
     static func smoothMode(from string: String?) -> SmoothMode? {
@@ -2819,6 +3063,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         customTemplate = globalState?.customTemplate
         graphEnabled = globalState?.graphEnabled ?? false
         governorEnabled = globalState?.governorEnabled ?? true
+        audioOutputDeviceUID = globalState?.audioOutputDeviceUID
         var cache: CVMetalTextureCache?
         if CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess {
             textureCache = cache
@@ -7818,6 +8063,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let p = Player(path: url.path)
         p.zeroCopyEnabled = textureCache != nil
+        p.preferredOutputDeviceUID = audioOutputDeviceUID
         player = p
         // No per-file state: last explicit global choice, else Blend
         // (Flow warp flickers on live action; Blend is the safe default).
@@ -7881,6 +8127,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let graphWasDirty = graphDirty
         graphDirty = false
         let govOn = governorEnabled
+        let outputUID = audioOutputDeviceUID
         let govWasDirty = governorDirty
         governorDirty = false
         let tplPending = templatePending
@@ -7928,6 +8175,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.customTemplate = tplCustom
             g.graphEnabled = graphOn
             g.governorEnabled = govOn
+            g.audioOutputDeviceUID = outputUID
             dict["__global__"] = g
             if path != self.historySuppressedPath {
                 if let entry {
@@ -9770,6 +10018,7 @@ final class UIController: NSObject {
     let hoverLabel = NSTextField(labelWithString: "")
     let volumeIcon = NSTextField(labelWithString: "🔊")
     let volumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
+    let outputButton = NSButton(title: "Out", target: nil, action: nil)
     let audioButton = NSButton(title: "Audio", target: nil, action: nil)
     let subtitleButton = NSButton(title: "Subs", target: nil, action: nil)
     let speedButton = NSButton(title: "1×", target: nil, action: nil)
@@ -9867,8 +10116,10 @@ final class UIController: NSObject {
         nextChapterButton.target = self; nextChapterButton.action = #selector(nextChapter)
         nextButton.target = self; nextButton.action = #selector(nextEpisode)
         screenshotButton.target = self; screenshotButton.action = #selector(screenshot)
-        textButton(openButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(qualityButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(governorButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
+        textButton(openButton); textButton(outputButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(qualityButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(governorButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
         playButton.target = self; playButton.action = #selector(togglePlay)
+        outputButton.target = self; outputButton.action = #selector(showOutputMenu(_:))
+        outputButton.toolTip = "Audio output device (this player only)"
         audioButton.target = self; audioButton.action = #selector(showAudioMenu(_:))
         subtitleButton.target = self; subtitleButton.action = #selector(showSubtitleMenu(_:))
         speedButton.target = self; speedButton.action = #selector(showSpeedMenu(_:))
@@ -9980,7 +10231,7 @@ final class UIController: NSObject {
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timeLabel.lineBreakMode = .byTruncatingTail
-        let row = NSStackView(views: [playButton, prevChapterButton, nextChapterButton, nextButton, openButton, timeLabel, spacer, volumeIcon, volumeSlider,
+        let row = NSStackView(views: [playButton, prevChapterButton, nextChapterButton, nextButton, openButton, timeLabel, spacer, volumeIcon, volumeSlider, outputButton,
                                       audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, graphButton, governorButton, qualityButton, statsButton, screenshotButton, fullscreenButton])
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -10420,6 +10671,132 @@ final class UIController: NSObject {
         showBar()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
         scheduleHide()
+    }
+
+    // MARK: - Audio output device switcher (per-player only)
+    // Sets the device on RyuMetal's own AVAudioEngine output unit;
+    // the system default output is never changed, so other apps
+    // keep playing where they were. Choice persists by device UID
+    // in state.json "__global__"; "System Default" clears it.
+    struct AudioOutputDevice { let id: AudioObjectID; let name: String; let uid: String? }
+
+    func audioOutputDevices() -> [AudioOutputDevice] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        func address(_ selector: AudioObjectPropertySelector,
+                     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal)
+            -> AudioObjectPropertyAddress {
+            AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
+                                       mElement: kAudioObjectPropertyElementMain)
+        }
+        var devAddr = address(kAudioHardwarePropertyDevices)
+        var devSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &devAddr, 0, nil, &devSize) == noErr,
+              devSize > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0,
+            count: Int(devSize) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &devAddr, 0, nil, &devSize, &ids) == noErr
+        else { return [] }
+        var devices: [AudioOutputDevice] = []
+        for id in ids {
+            var streamAddr = address(kAudioDevicePropertyStreams,
+                                     scope: kAudioObjectPropertyScopeOutput)
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil,
+                                                 &streamSize) == noErr,
+                  streamSize > 0 else { continue }
+            var nameAddr = address(kAudioObjectPropertyName)
+            var cfName: Unmanaged<CFString>? = nil
+            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let name: String
+            if AudioObjectGetPropertyData(id, &nameAddr, 0, nil,
+                                          &nameSize, &cfName) == noErr,
+               let cfName {
+                name = cfName.takeRetainedValue() as String
+            } else { name = "Output device \(id)" }
+            devices.append(AudioOutputDevice(id: id, name: name,
+                                             uid: Player.deviceUID(id)))
+        }
+        return devices
+    }
+
+    @objc func showOutputMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        // Checkmark = this player's current choice, not the system
+        // default. No override -> "System Default" is checked.
+        let chosenUID = renderer.audioOutputDeviceUID
+        let sysItem = NSMenuItem(title: "System Default",
+                                 action: #selector(pickSystemDefaultOutput(_:)),
+                                 keyEquivalent: "")
+        sysItem.target = self
+        sysItem.state = chosenUID == nil ? .on : .off
+        menu.addItem(sysItem)
+        menu.addItem(.separator())
+        let devices = audioOutputDevices()
+        if devices.isEmpty {
+            let item = NSMenuItem(title: "No output devices", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        for d in devices {
+            let item = NSMenuItem(title: d.name, action: #selector(pickOutput(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = d.uid as NSString?
+            item.state = (d.uid != nil && d.uid == chosenUID) ? .on : .off
+            menu.addItem(item)
+        }
+        popUp(menu, from: sender)
+    }
+    /// Persist the per-player choice immediately (also covers picking
+    /// before any file is open; next Player applies it on start).
+    func persistOutputChoice(uid: String?) {
+        renderer.audioOutputDeviceUID = uid
+        var dict = StateStore.load()
+        var g = dict["__global__"] ?? FileState()
+        g.audioOutputDeviceUID = uid
+        dict["__global__"] = g
+        StateStore.save(dict)
+    }
+    @objc func pickSystemDefaultOutput(_ item: NSMenuItem) {
+        let previous = renderer.audioOutputDeviceUID
+        if previous == nil {
+            showOSD("Audio output: System Default (player only)")
+            showBar()
+            return
+        }
+        if let player = renderer.player,
+           !player.switchOutputDevice(uid: nil, id: nil) {
+            showOSD("Audio output switch failed: System Default")
+            showBar()
+            return
+        }
+        persistOutputChoice(uid: nil)
+        showOSD("Audio output: System Default (player only)")
+        showBar()
+    }
+    @objc func pickOutput(_ item: NSMenuItem) {
+        guard let uid = item.representedObject as? String,
+              let device = audioOutputDevices().first(where: { $0.uid == uid })
+        else {
+            print("RyuMetal: audio output device \(item.title) has no UID / vanished")
+            showOSD("Audio output switch failed: \(item.title)")
+            showBar()
+            return
+        }
+        if uid == renderer.audioOutputDeviceUID {
+            showOSD("Audio output: \(item.title) (player only)")
+            showBar()
+            return
+        }
+        if let player = renderer.player,
+           !player.switchOutputDevice(uid: uid, id: device.id) {
+            showOSD("Audio output switch failed: \(item.title)")
+            showBar()
+            return
+        }
+        persistOutputChoice(uid: uid)
+        showOSD("Audio output: \(item.title) (player only)")
+        showBar()
     }
     @objc func showAudioMenu(_ sender: NSButton) {
         let menu = NSMenu()
