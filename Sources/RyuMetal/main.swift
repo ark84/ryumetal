@@ -789,8 +789,21 @@ final class Player {
         }
         return applyOutputDevice(id: Self.systemDefaultOutputID())
     }
-    /// Reconnect graph, restart engine, resync if playing. Engine
-    /// stopped and output device already applied by the caller.
+    /// Reconnect graph, restart engine, resync. Engine stopped and
+    /// output device already applied by the caller. The caller
+    /// stopped the node, which drops every scheduled buffer (the
+    /// ~lookahead of audio) and resets its sampleTime, while the
+    /// decode position stays lookahead-ahead of the picture. So
+    /// resync is NOT playing-only: without a seek, a paused switch
+    /// left a stale audioBasePTS + reset sampleTime as the clock
+    /// and no audio scheduled at the picture position -- on Play
+    /// the video froze for seconds until the clock caught up to
+    /// the queued frames. Always invalidate the audio clock and
+    /// seek to the resume position (paused seek prerolls and
+    /// refills audio+video at the position, so Play is immediate;
+    /// playing seek drops pre-target frames as usual). Ended is
+    /// exempt: buffers already dropped at EOF, seek would clear
+    /// ended and resurrect playback at the duration.
     func reconnectEngineAndResync(resumeTime: Double, wasPlaying: Bool) {
         beginAudioConfig(); defer { endAudioConfig() }
         suppressConfigChangeUntil = Date().addingTimeInterval(1.5)
@@ -803,11 +816,22 @@ final class Player {
         engine.prepare()
         try? engine.start()
         lock.lock()
-        let resync = wasPlaying && hasAudio && audioBasePTS != nil
-        if resync { wallBasePTS = resumeTime; wallStart = Date() }
+        // Paused: current wallBasePTS is the position (a config
+        // change captured before a pause during coalescing would
+        // rewind past it). Playing: caller's captured time.
+        let target = paused ? wallBasePTS : resumeTime
+        let resync = hasAudio && !ended
+        if resync {
+            audioBasePTS = nil // stale base + reset sampleTime
+            audioStartSample = 0
+            scheduledSamples = 0
+            wallBasePTS = target; wallStart = Date()
+        }
         lock.unlock()
         if resync {
-            seek(to: resumeTime)
+            print("RyuMetal audio resync seek -> \(target)s playing=\(wasPlaying)")
+            fflush(stdout)
+            seek(to: target)
         } else if !wasPlaying, node.engine != nil {
             node.pause() // stay paused; engine ready for resume
         }
@@ -849,9 +873,10 @@ final class Player {
     // scheduled buffers / node sampleTime can no longer be trusted,
     // so the audio-master clock would stall or jump. Rebuild the
     // graph (re-applying our per-player override, or the new system
-    // default when following it) and, if playing, resync by seeking
-    // to the media time captured when the change began. If paused,
-    // just rebuild/prepare. Notifications are coalesced (0.35s)
+    // default when following it) and resync by seeking to the media
+    // time captured when the change began -- paused too, since the
+    // node stop drops scheduled audio either way (see
+    // reconnectEngineAndResync). Notifications are coalesced (0.35s)
     // because one switch commonly posts several, and self-triggered
     // ones from our own device set / rebuild are suppressed.
     func handleAudioConfigChange() {
@@ -1622,6 +1647,11 @@ final class Player {
         let rateNow = audioOutputRate
         lock.unlock()
         if pausedNow && pts < wallBaseNow - 0.05 { return } // paused-seek preroll
+        // Play pressed mid-preroll (e.g. right after a paused audio
+        // switch resync): pre-target audio must still not schedule,
+        // or the audio clock rebases to the keyframe and playback
+        // rewinds. prerollTarget is decode-thread only, like this.
+        if let pt = prerollTarget, pts >= 0, pts < pt - 0.05 { return }
         if let skip = skipUntil, pts >= 0, pts < skip - 0.05 { return } // playing seek: pre-target audio
         if pendingAudioPTS == nil { pendingAudioPTS = max(0, pts) }
         pendingAudio.append(pcm.prefix(produced * 2 * 4))

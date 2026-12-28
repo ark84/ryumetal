@@ -142,6 +142,13 @@ Current invariants only — history lives in git log.
   admission is counted only when spread work exists.
 - EOF waits for seek/track/stop, never spins; clock capped
   at EOF.
+- Audio graph rebuild (Out switch, external device change,
+  failed-switch restore) always invalidates the audio clock
+  and resync-seeks to the resume position, paused included:
+  node stop drops scheduled buffers + resets sampleTime while
+  decode stays lookahead-ahead, so paused-no-seek froze video
+  for seconds on Play. Ended exempt. Pre-target audio never
+  schedules during preroll, even if Play lands mid-preroll.
 
 ## Process
 

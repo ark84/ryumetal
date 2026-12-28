@@ -66,7 +66,9 @@ mapping present at up to 120 fps.
 - Any container/codec FFmpeg reads, still images too.
 - Audio: float32 stereo, explicit 5.1/7.1 downmix, AVAudioEngine
   clock as master. The **Out** button switches RyuMetal's own
-  output device only; the system default is untouched. No Atmos
+  output device only; the system default is untouched. Switching
+  output (playing or paused) resyncs at the current position, so
+  Play resumes immediately. No Atmos
   object rendering or bitstream passthrough.
 - Subtitles: embedded text tracks (SRT/ASS/mov_text), external
   same-basename `.srt`/`.ass` sidecars auto-loaded, delay adjust.
