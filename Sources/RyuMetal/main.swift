@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Accelerate
 import AVFoundation
 import CoreAudio
@@ -88,7 +89,8 @@ struct VideoFrame {
     var planarHDR: Bool {
         isComplete && isHDR
             && ((yPlane != nil && uvPlane != nil)
-                || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
     }
     // Zero-copy SDR YUV (NV12 / 10-bit P010 anime): converted to BGRA in
     // Metal before interp/chroma/scaler, which all expect BGRA input.
@@ -178,9 +180,11 @@ struct FileState: Codable {
     // Frame graph opt-in (meaningful on "__global__" only; per-file
     // entries encode the default and are never read back for this).
     var graphEnabled: Bool = false
-    // Quality governor opt-out (meaningful on "__global__" only).
-    // Default on: GPU budget 7.5ms at 120Hz, stepwise degrade.
-    var governorEnabled: Bool = true
+    // Bicubic smoothing for VT-SR sharpness (meaningful on
+    // "__global__" only; default off = Soft15 eye-approved look).
+    var bicubicSmoothing: Bool = false
+    // (Removed 2026-12-28: no auto quality degrade; an old
+    // state.json key for it is simply ignored on decode.)
     // Per-player audio output override by device UID (meaningful on
     // "__global__" only; nil = follow system default output).
     var audioOutputDeviceUID: String? = nil
@@ -189,7 +193,7 @@ struct FileState: Codable {
         case position, duration, volume, speed, smooth, scaler
         case postProfile, post // legacy Bool
         case audioTrack, subtitleTrack, statsEnabled, edrEnabled, sdrExpansion, motionBlur, subtitleDelay, lastPlayed
-        case settingsSaved, templateMode, animeTemplate, hdrTemplate, customTemplate, graphEnabled, governorEnabled, audioOutputDeviceUID
+        case settingsSaved, templateMode, animeTemplate, hdrTemplate, customTemplate, graphEnabled, bicubicSmoothing, audioOutputDeviceUID
     }
     init(position: Double = 0, duration: Double = 0, volume: Float = 1, speed: Float = 1,
          smooth: String = "off", scaler: String = "temporal", postProfile: String = "anime",
@@ -198,7 +202,7 @@ struct FileState: Codable {
          motionBlur: String = "off",
          subtitleDelay: Double = 0, lastPlayed: Double? = nil,
          settingsSaved: Bool = false, templateMode: String = "auto",
-         graphEnabled: Bool = false, governorEnabled: Bool = true) {
+         graphEnabled: Bool = false, bicubicSmoothing: Bool = false) {
         self.position = position; self.duration = duration; self.volume = volume
         self.speed = speed; self.smooth = smooth; self.scaler = scaler
         self.postProfile = postProfile; self.audioTrack = audioTrack
@@ -207,7 +211,8 @@ struct FileState: Codable {
         self.motionBlur = motionBlur
         self.subtitleDelay = subtitleDelay; self.lastPlayed = lastPlayed
         self.settingsSaved = settingsSaved; self.templateMode = templateMode
-        self.graphEnabled = graphEnabled; self.governorEnabled = governorEnabled
+        self.graphEnabled = graphEnabled
+        self.bicubicSmoothing = bicubicSmoothing
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -236,7 +241,7 @@ struct FileState: Codable {
         hdrTemplate = try c.decodeIfPresent(TemplateSettings.self, forKey: .hdrTemplate)
         customTemplate = try c.decodeIfPresent(TemplateSettings.self, forKey: .customTemplate)
         graphEnabled = try c.decodeIfPresent(Bool.self, forKey: .graphEnabled) ?? false
-        governorEnabled = try c.decodeIfPresent(Bool.self, forKey: .governorEnabled) ?? true
+        bicubicSmoothing = try c.decodeIfPresent(Bool.self, forKey: .bicubicSmoothing) ?? false
         audioOutputDeviceUID = try c.decodeIfPresent(String.self, forKey: .audioOutputDeviceUID)
     }
     func encode(to encoder: Encoder) throws {
@@ -262,7 +267,7 @@ struct FileState: Codable {
         try c.encodeIfPresent(hdrTemplate, forKey: .hdrTemplate)
         try c.encodeIfPresent(customTemplate, forKey: .customTemplate)
         try c.encode(graphEnabled, forKey: .graphEnabled)
-        try c.encode(governorEnabled, forKey: .governorEnabled)
+        try c.encode(bicubicSmoothing, forKey: .bicubicSmoothing)
         try c.encodeIfPresent(audioOutputDeviceUID, forKey: .audioOutputDeviceUID)
     }
 }
@@ -352,6 +357,12 @@ final class Player {
     var seekRequest: Double? = nil
     var seekGeneration = 0       // bumped on every seek/track reset request (lock)
     var activeFrameGeneration = 0 // decode thread: epoch stamped on queued frames
+    var skipUntil: Double? = nil // decode thread: playing-seek target; drop pre-target frames
+    var openFailed = false // lock: openAll failed; never overwrite resume state
+    var externalCues: [SubtitleCue] = [] // sidecar .srt/.ass, same basename
+    var externalSubName = ""
+    var hwFormatChosen = false // decode thread: from first decoded frame format
+    var hwFormatKnown = false // decode thread: first frame seen
     var prerollTarget: Double? = nil // decode thread: while paused, decode until a frame at/after this PTS is queued
     var prerollPackets = 0
     // Paused-seek presentation hold (lock): renderer must not present
@@ -361,6 +372,7 @@ final class Player {
     var pausedSeekGeneration = -1
     var pausedSeekReady = false // preroll done: target frame queued / EOF / cap
     var finished = false
+    var eofClockCap: Double? = nil // lock: clock ceiling at EOF (unknown duration)
     var ended = false // EOF reached, no next file: paused at duration (lock)
     var volume: Float = 1.0
     var speed: Float = 1.0
@@ -383,6 +395,15 @@ final class Player {
     var audioFormat = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     var audioOutputRate: Double = 48000
     var engineConfigured = false
+    // >0 while main rewires the audio graph (attach/disconnect/device
+    // switch/engine stop-start). Guarded by lock. flushAudioBatch
+    // defers while >0: play/schedule on a detached/stopped node
+    // throws an AVAudioPlayerNode NSException (race, 2026-12-28 audit).
+    var audioConfigDepth = 0
+    func beginAudioConfig() { lock.lock(); audioConfigDepth += 1; lock.unlock() }
+    func endAudioConfig() {
+        lock.lock(); audioConfigDepth = max(0, audioConfigDepth - 1); lock.unlock()
+    }
     var audioBasePTS: Double? = nil   // PTS of first scheduled sample after (re)start
     var audioStartSample: Int64 = 0    // node sampleTime at that point (approx 0 after stop)
     var scheduledSamples: Int64 = 0
@@ -456,19 +477,26 @@ final class Player {
         // Never report past the end once decode hit EOF: the audio
         // node / wall clock keep running after the last buffer, which
         // showed e.g. 2:17 / 1:50 when no next file auto-advanced.
-        lock.lock(); let fin = finished, end = ended; lock.unlock()
+        lock.lock()
+        let fin = finished, end = ended, isPausedNow = paused
+        let hasAud = hasAudio && audioConfigDepth == 0
+        let base = audioBasePTS, startSample = audioStartSample
+        let rate = audioOutputRate, wallBase = wallBasePTS, wallT = wallStart, spd = speed
+        lock.unlock()
         if end, duration > 0 { return duration }
         let raw: Double
-        if paused {
-            raw = wallBasePTS
-        } else if hasAudio, let base = audioBasePTS,
+        if isPausedNow {
+            raw = wallBase
+        } else if hasAud, let base,
                   let nodeTime = node.lastRenderTime,
                   let playerTime = node.playerTime(forNodeTime: nodeTime) {
-            raw = base + Double(playerTime.sampleTime - audioStartSample) / audioOutputRate
+            raw = base + Double(playerTime.sampleTime - startSample) / rate
         } else {
-            raw = wallBasePTS + Date().timeIntervalSince(wallStart) * Double(speed)
+            raw = wallBase + Date().timeIntervalSince(wallT) * Double(spd)
         }
         if fin, duration > 0 { return min(max(0, raw), duration) }
+        lock.lock(); let cap = eofClockCap; lock.unlock()
+        if fin, let cap { return min(max(0, raw), cap) }
         return raw
     }
 
@@ -483,11 +511,22 @@ final class Player {
         ended = true
         paused = true
         pausedSeekTarget = nil; pausedSeekReady = false
+        // Node is stopped below, dropping its buffers: the audio
+        // base/scheduled count no longer describe anything
+        // scheduled. Nil them so clock()/scheduledAudioEnd fall
+        // back to wallBasePTS instead of a stale base + reset
+        // sampleTime (wrong clock between Play's seek-to-0 and
+        // the decode thread's resetAfterSeek). Play at EOF
+        // already seeks to 0 in togglePause; no extra seek here.
+        audioBasePTS = nil
+        audioStartSample = 0
+        scheduledSamples = 0
+        wallBasePTS = duration > 0 ? duration : now
+        let base = wallBasePTS
         lock.broadcast()
         lock.unlock()
-        wallBasePTS = duration > 0 ? duration : now
-        node.pause()
-        print("RyuMetal EOF: paused at \(wallBasePTS)s (duration \(duration)s, no next file)")
+        if node.engine != nil { node.stop() } // drop stale EOF buffers
+        print("RyuMetal EOF: paused at \(base)s (duration \(duration)s, no next file)")
         fflush(stdout)
         return true
     }
@@ -496,8 +535,16 @@ final class Player {
     /// so a drained video queue doesn't cut the audio tail).
     var scheduledAudioEnd: Double? {
         lock.lock(); defer { lock.unlock() }
+        return scheduledAudioEndLocked()
+    }
+    // Caller holds lock.
+    func scheduledAudioEndLocked() -> Double? {
         guard hasAudio, let base = audioBasePTS, audioOutputRate > 0 else { return nil }
         return base + Double(scheduledSamples) / audioOutputRate
+    }
+    func clockLockedApprox() -> Double {
+        paused ? wallBasePTS
+            : wallBasePTS + Date().timeIntervalSince(wallStart) * Double(speed)
     }
 
     func togglePause() {
@@ -513,13 +560,15 @@ final class Player {
         if !p { pausedSeekTarget = nil; pausedSeekReady = false } // playing: no hold
         lock.unlock()
         if p {
-            wallBasePTS = now
-            node.pause()
+            lock.lock(); wallBasePTS = now; lock.unlock()
+            if node.engine != nil { node.pause() }
         } else {
-            wallStart = Date()
-            if hasAudio {
+            lock.lock(); wallStart = Date()
+            let hasAud = hasAudio, configuring = audioConfigDepth > 0
+            lock.unlock()
+            if hasAud, !configuring, node.engine != nil {
                 if !engine.isRunning { engine.prepare(); try? engine.start() }
-                node.play()
+                if engine.isRunning { node.play() }
             }
         }
         lock.lock(); lock.broadcast(); lock.unlock()
@@ -528,7 +577,7 @@ final class Player {
     func seek(to target: Double) {
         lock.lock()
         ended = false
-        finished = false // decode thread re-sets at real EOF
+        finished = false; eofClockCap = nil // decode thread re-sets at real EOF
         seekGeneration += 1
         seekRequest = max(0, min(duration > 0 ? duration : target, target))
         if paused {
@@ -563,8 +612,7 @@ final class Player {
     }
     func setSpeed(_ r: Float) {
         let now = clock()
-        lock.lock(); speed = r; lock.unlock()
-        wallBasePTS = now; wallStart = Date()
+        lock.lock(); speed = r; wallBasePTS = now; wallStart = Date(); lock.unlock()
         timePitch.rate = r
         print("RyuMetal speed \(r)"); fflush(stdout)
     }
@@ -654,7 +702,7 @@ final class Player {
         }
         statVideoCodec = vc; statAudioCodec = ac; statSubtitleLabel = sub
         statWidth = w; statHeight = h; statFPS = fps; statBitrate = br
-        statHardwareDecode = vCtx?.pointee.hw_device_ctx != nil
+        statHardwareDecode = hwFormatChosen
         statAudioSampleRate = sr; statAudioChannels = ch
         lock.unlock()
     }
@@ -666,7 +714,8 @@ final class Player {
         }
         configChangeWork?.cancel(); configChangeWork = nil
         lock.lock(); stopFlag = true; lock.broadcast(); lock.unlock()
-        node.stop()
+        beginAudioConfig() // terminal: flush defers, never reschedules
+        if node.engine != nil { node.stop() }
         engine.stop()
         _ = threadDone.wait(timeout: .now() + 3)
     }
@@ -743,6 +792,7 @@ final class Player {
     /// Reconnect graph, restart engine, resync if playing. Engine
     /// stopped and output device already applied by the caller.
     func reconnectEngineAndResync(resumeTime: Double, wasPlaying: Bool) {
+        beginAudioConfig(); defer { endAudioConfig() }
         suppressConfigChangeUntil = Date().addingTimeInterval(1.5)
         engine.disconnectNodeOutput(node)
         engine.disconnectNodeOutput(timePitch)
@@ -752,11 +802,13 @@ final class Player {
         node.volume = volume
         engine.prepare()
         try? engine.start()
-        if wasPlaying && hasAudio && audioBasePTS != nil {
-            wallBasePTS = resumeTime
-            wallStart = Date()
+        lock.lock()
+        let resync = wasPlaying && hasAudio && audioBasePTS != nil
+        if resync { wallBasePTS = resumeTime; wallStart = Date() }
+        lock.unlock()
+        if resync {
             seek(to: resumeTime)
-        } else if !wasPlaying {
+        } else if !wasPlaying, node.engine != nil {
             node.pause() // stay paused; engine ready for resume
         }
     }
@@ -772,7 +824,8 @@ final class Player {
         let oldUID = preferredOutputDeviceUID
         configChangeWork?.cancel(); configChangeWork = nil
         configChangeResumeTime = nil
-        node.stop()
+        beginAudioConfig(); defer { endAudioConfig() }
+        if node.engine != nil { node.stop() }
         if engine.isRunning { engine.stop() }
         let target = id ?? Self.systemDefaultOutputID()
         let status = applyOutputDevice(id: target)
@@ -819,7 +872,8 @@ final class Player {
             self.lock.lock(); let stopped = self.stopFlag; self.lock.unlock()
             if stopped { return }
             let wasPlaying = !self.isPaused && !self.isEnded
-            self.node.stop()
+            self.beginAudioConfig(); defer { self.endAudioConfig() }
+            if self.node.engine != nil { self.node.stop() }
             if self.engine.isRunning { self.engine.stop() }
             _ = self.applyPreferredOutputDevice()
             print("RyuMetal audio device changed: engine rebuilt, playing=\(wasPlaying) resume=\(resumeTime)s")
@@ -837,6 +891,7 @@ final class Player {
                 queue: .main) { [weak self] _ in self?.handleAudioConfigChange() }
         }
         print("RyuMetal player start: attaching audio graph"); fflush(stdout)
+        beginAudioConfig()
         engine.attach(node)
         engine.attach(timePitch)
         timePitch.rate = speed
@@ -853,7 +908,8 @@ final class Player {
         print("RyuMetal player start: starting engine"); fflush(stdout)
         try? engine.start()
         print("RyuMetal player start: engine started"); fflush(stdout)
-        wallStart = Date()
+        endAudioConfig()
+        lock.lock(); wallStart = Date(); lock.unlock()
         let t = Thread { [self] in decodeLoop(); threadDone.signal() }
         t.stackSize = 1 << 20
         t.start()
@@ -920,11 +976,12 @@ final class Player {
         guard let ctx = avcodec_alloc_context3(codec) else { return nil }
         if avcodec_parameters_to_context(ctx, par) < 0 { var c: UnsafeMutablePointer<AVCodecContext>? = ctx; avcodec_free_context(&c); return nil }
         ctx.pointee.thread_count = 0
+        var hwRef: UnsafeMutablePointer<AVBufferRef>?
         if hw {
-            var hwRef: UnsafeMutablePointer<AVBufferRef>?
             if av_hwdevice_ctx_create(&hwRef, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) >= 0 {
-                hwDevice = hwRef
                 ctx.pointee.hw_device_ctx = av_buffer_ref(hwRef)
+                // No shared state: hwFormatChosen is set from the
+                // first decoded frame's format (convertVideo).
                 ctx.pointee.get_format = { _, fmts in
                     var p = fmts
                     while let f = p?.pointee, f != AV_PIX_FMT_NONE {
@@ -936,7 +993,13 @@ final class Player {
             }
         }
         if avcodec_open2(ctx, codec, nil) < 0 {
-            var c: UnsafeMutablePointer<AVCodecContext>? = ctx; avcodec_free_context(&c); return nil
+            var c: UnsafeMutablePointer<AVCodecContext>? = ctx; avcodec_free_context(&c)
+            if hwRef != nil { var h = hwRef; av_buffer_unref(&h) }
+            return nil
+        }
+        if let hwRef { // only now own it; unref any prior device
+            if hwDevice != nil { var h = hwDevice; av_buffer_unref(&h) }
+            hwDevice = hwRef
         }
         return ctx
     }
@@ -948,16 +1011,19 @@ final class Player {
     // and resetAfterSeek (track switch) also stops/resets the node.
     func configureAudioEngine(rate: Int) {
         let apply = { [self] in
+            beginAudioConfig(); defer { endAudioConfig() }
+            lock.lock(); let stopping = stopFlag; lock.unlock()
+            if stopping { return } // never restart a stopped player's engine
             if engineConfigured && audioOutputRate == Double(rate) { return }
             let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2)!
             suppressConfigChangeUntil = Date().addingTimeInterval(1.5)
-            node.stop()
+            if node.engine != nil { node.stop() }
             if engine.isRunning { engine.stop() }
             if preferredOutputDeviceUID != nil { _ = applyPreferredOutputDevice() }
             engine.disconnectNodeOutput(node)
             engine.disconnectNodeOutput(timePitch)
             audioFormat = fmt
-            audioOutputRate = Double(rate)
+            lock.lock(); audioOutputRate = Double(rate); lock.unlock()
             engine.connect(node, to: timePitch, format: fmt)
             engine.connect(timePitch, to: engine.mainMixerNode, format: fmt)
             timePitch.rate = speed
@@ -967,16 +1033,28 @@ final class Player {
             print("RyuMetal audio engine -> stereo float32 \(rate) Hz"); fflush(stdout)
         }
         if Thread.isMainThread { apply() }
-        else { DispatchQueue.main.sync(execute: apply) }
+        else {
+            // main.async + poll, not main.sync: stop() blocks main on
+            // threadDone, so a main.sync here deadlocks until its 3s
+            // timeout. Polling lets stopFlag abort this wait at once.
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async { apply(); done.signal() }
+            while done.wait(timeout: .now() + 0.05) == .timedOut {
+                lock.lock(); let stopping = stopFlag; lock.unlock()
+                if stopping { return }
+            }
+        }
     }
 
     func setupSwr() {
         discardPendingAudio() // old rate/track samples are not schedulable
         if let old = swr { var o: OpaquePointer? = old; swr_free(&o); swr = nil }
-        guard let aCtx else { hasAudio = false; return }
+        guard let aCtx else { lock.lock(); hasAudio = false; lock.unlock(); return }
         let inRate = Int(aCtx.pointee.sample_rate)
         guard inRate > 0, aCtx.pointee.ch_layout.nb_channels > 0,
-              aCtx.pointee.sample_fmt != AV_SAMPLE_FMT_NONE else { hasAudio = false; return }
+              aCtx.pointee.sample_fmt != AV_SAMPLE_FMT_NONE else {
+            lock.lock(); hasAudio = false; lock.unlock(); return
+        }
         // Native rate preserved; resample only outside 8k-192k.
         let outRate = min(max(inRate, 8000), 192000)
         configureAudioEngine(rate: outRate)
@@ -996,12 +1074,30 @@ final class Player {
             av_opt_set_double(UnsafeMutableRawPointer(s), "surround_mix_level", 0.70710678, 0)
             av_opt_set_double(UnsafeMutableRawPointer(s), "lfe_mix_level", 1.0, 0)
             av_opt_set_double(UnsafeMutableRawPointer(s), "rematrix_maxval", 1.0, 0)
-            if swr_init(s) >= 0 { swr = s; hasAudio = true }
-            else { var o: OpaquePointer? = s; swr_free(&o); hasAudio = false }
-        } else { hasAudio = false }
+            if swr_init(s) >= 0 {
+                swr = s; lock.lock(); hasAudio = true; lock.unlock()
+            } else {
+                var o: OpaquePointer? = s; swr_free(&o)
+                lock.lock(); hasAudio = false; lock.unlock()
+            }
+        } else { lock.lock(); hasAudio = false; lock.unlock() }
     }
 
     func openAll() -> Bool {
+        // Failure cleanup: fmt/codecs/hw device must not leak (the
+        // Player is discarded on open failure; nothing else frees).
+        func failCleanup() {
+            if let old = swr { var o: OpaquePointer? = old; swr_free(&o); swr = nil }
+            if vCtx != nil { var c = vCtx; avcodec_free_context(&c); vCtx = nil }
+            if aCtx != nil { var c = aCtx; avcodec_free_context(&c); aCtx = nil }
+            if sCtx != nil { var c = sCtx; avcodec_free_context(&c); sCtx = nil }
+            if hwDevice != nil { var h = hwDevice; av_buffer_unref(&h); hwDevice = nil }
+            if fmt != nil {
+                var f: UnsafeMutablePointer<AVFormatContext>? = fmt
+                avformat_close_input(&f); fmt = nil
+            }
+            lock.lock(); hasAudio = false; lock.unlock()
+        }
         // Attachment streams (fonts/cover art in MKV) have no codec;
         // avformat_find_stream_info warns per attachment ("Could not
         // find codec parameters ... unknown codec" + probesize hint),
@@ -1011,7 +1107,7 @@ final class Player {
         var f: UnsafeMutablePointer<AVFormatContext>?
         if avformat_open_input(&f, path, nil, nil) < 0 { return false }
         fmt = f
-        if avformat_find_stream_info(fmt, nil) < 0 { return false }
+        if avformat_find_stream_info(fmt, nil) < 0 { failCleanup(); return false }
         // Normalize timeline: MP4 edit lists / TS can carry a nonzero
         // container start_time; video/audio/subtitle/chapter PTS all sit
         // on that absolute timeline while clock/seek/UI expect 0-based.
@@ -1034,20 +1130,20 @@ final class Player {
             aStream = pref
         }
         if let pref = preferredSubtitleTrack {
-            if pref < 0 { sStream = -1 }
+            if pref == -1 { sStream = -1 }
             else if let st = fmt?.pointee.streams?[pref], st.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE {
                 sStream = pref
             }
         }
         detectHDR()
-        guard vStream >= 0, let fmt else { return false }
+        guard vStream >= 0, let fmt else { failCleanup(); return false }
         vTimeBase = fmt.pointee.streams![vStream]!.pointee.time_base
         if aStream >= 0 { aTimeBase = fmt.pointee.streams![aStream]!.pointee.time_base }
         if sStream >= 0 { sTimeBase = fmt.pointee.streams![sStream]!.pointee.time_base }
         vCtx = openCodec(stream: vStream, hw: true) ?? openCodec(stream: vStream, hw: false)
-        guard vCtx != nil else { return false }
+        guard vCtx != nil else { failCleanup(); return false }
         aCtx = openCodec(stream: aStream, hw: false)
-        hasAudio = aCtx != nil
+        lock.lock(); hasAudio = aCtx != nil; lock.unlock()
         sCtx = openCodec(stream: sStream, hw: false)
         setupSwr()
         // log every stream + build UI track lists
@@ -1070,6 +1166,15 @@ final class Player {
                                          isTextSubtitle: rank == 0))
             }
         }
+        loadSidecarSubtitles()
+        if !externalCues.isEmpty {
+            sTracks.append(TrackInfo(index: -2, label: "External: \(externalSubName)",
+                                     isTextSubtitle: true))
+            if preferredSubtitleTrack == -2 || (sStream < 0 && preferredSubtitleTrack == nil) {
+                sStream = -2
+                lock.lock(); cues = externalCues; lock.unlock()
+            }
+        }
         lock.lock(); audioTracks = aTracks; subtitleTracks = sTracks; lock.unlock()
         refreshStatsMetadata()
         print("RyuMetal open v=\(vStream) a=\(aStream) s=\(sStream) dur=\(duration) hw=\(hwDevice != nil)")
@@ -1081,6 +1186,60 @@ final class Player {
         return true
     }
 
+    // Sidecar subtitles: same basename .srt/.ass/.ssa next to the file.
+    func loadSidecarSubtitles() {
+        let base = (path as NSString).deletingPathExtension
+        for ext in ["srt", "ass", "ssa"] {
+            let candidate = base + "." + ext
+            let raw = (try? String(contentsOfFile: candidate, encoding: .utf8))
+                ?? (try? String(contentsOfFile: candidate, encoding: .isoLatin1))
+            guard let raw else { continue }
+            let parsed = ext == "srt" ? parseSRT(raw) : parseASS(raw)
+            if !parsed.isEmpty {
+                externalCues = parsed
+                externalSubName = (candidate as NSString).lastPathComponent
+                print("RyuMetal external subtitles: \(externalSubName) \(parsed.count) cues")
+                fflush(stdout)
+                return
+            }
+        }
+    }
+    func parseTimestamp(_ t: String) -> Double? {
+        // SRT 00:01:02,500 / ASS 0:01:02.50
+        let parts = t.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: ",", with: ".").split(separator: ":")
+        guard parts.count == 3, let h = Double(parts[0]),
+              let m = Double(parts[1]), let sec = Double(parts[2]) else { return nil }
+        return h * 3600 + m * 60 + sec
+    }
+    func parseSRT(_ raw: String) -> [SubtitleCue] {
+        var out: [SubtitleCue] = []
+        for block in raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n\n") {
+            let lines = block.components(separatedBy: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            guard let ti = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let times = lines[ti].components(separatedBy: "-->")
+            guard times.count == 2, let start = parseTimestamp(times[0]),
+                  let end = parseTimestamp(times[1]) else { continue }
+            let text = cleanSubtitleText(stripHTMLTags(
+                lines[(ti + 1)...].joined(separator: "\n")))
+            if !text.isEmpty { out.append(SubtitleCue(start: start, end: max(end, start + 0.5), text: text)) }
+        }
+        return out.sorted { $0.start < $1.start }
+    }
+    func parseASS(_ raw: String) -> [SubtitleCue] {
+        var out: [SubtitleCue] = []
+        for line in raw.components(separatedBy: .newlines) where line.hasPrefix("Dialogue:") {
+            let parts = line.dropFirst("Dialogue:".count)
+                .split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false)
+            guard parts.count == 10, let start = parseTimestamp(String(parts[1])),
+                  let end = parseTimestamp(String(parts[2])) else { continue }
+            let text = stripASS(String(parts[9]))
+            if !text.isEmpty { out.append(SubtitleCue(start: start, end: max(end, start + 0.5), text: text)) }
+        }
+        return out.sorted { $0.start < $1.start }
+    }
     func parseChapters() {
         guard let fmt, fmt.pointee.nb_chapters > 0, let list = fmt.pointee.chapters else { return }
         var out: [ChapterInfo] = []
@@ -1133,7 +1292,8 @@ final class Player {
             }
         }
         if isHDR {
-            let label = dvProfile >= 0 ? "Dolby Vision P\(dvProfile) (RPU)"
+            let label = dvProfile == 5 ? "Dolby Vision P5 (unsupported colour, approximate)"
+                        : dvProfile >= 0 ? "Dolby Vision P\(dvProfile) (RPU)"
                         : isHLG ? "HLG" : "HDR10"
             print("RyuMetal HDR: \(label) peak=\(peakNits) trc=\(trc.rawValue) prim=\(prim.rawValue)")
             fflush(stdout)
@@ -1257,6 +1417,15 @@ final class Player {
         }
     }
     func convertVideo(_ frame: UnsafeMutablePointer<AVFrame>) -> VideoFrame? {
+        if !hwFormatKnown {
+            // Instance flag from the actual first frame (no static
+            // shared with a dying previous Player); refresh stats so
+            // hardwareDecode is right from frame 1, not next open.
+            hwFormatKnown = true
+            hwFormatChosen = frame.pointee.format
+                == AV_PIX_FMT_VIDEOTOOLBOX.rawValue
+            refreshStatsMetadata()
+        }
         let dovi = extractDOVI(frame)
         // Zero-copy: FFmpeg VideoToolbox frames carry the CVPixelBuffer in
         // data[3]. Retain it in the VideoFrame; the renderer wraps its
@@ -1448,13 +1617,18 @@ final class Player {
         var pts = ptsSeconds(frame.pointee.best_effort_timestamp, aTimeBase)
         if pts < 0 { pts = ptsSeconds(frame.pointee.pts, aTimeBase) }
         if pts >= 0 { pts = max(0, pts - timelineOffset) }
-        if paused && pts < wallBasePTS - 0.05 { return } // paused-seek preroll: pre-target audio
+        lock.lock()
+        let pausedNow = paused, wallBaseNow = wallBasePTS
+        let rateNow = audioOutputRate
+        lock.unlock()
+        if pausedNow && pts < wallBaseNow - 0.05 { return } // paused-seek preroll
+        if let skip = skipUntil, pts >= 0, pts < skip - 0.05 { return } // playing seek: pre-target audio
         if pendingAudioPTS == nil { pendingAudioPTS = max(0, pts) }
         pendingAudio.append(pcm.prefix(produced * 2 * 4))
         pendingAudioFrames += produced
         // ~0.5s batches; ~0.1s for the first batch after (re)start so
         // audio clock starts promptly after open/seek/track switch.
-        let threshold = Int(audioOutputRate * (audioBasePTS == nil ? 0.1 : 0.5))
+        let threshold = Int(rateNow * (audioBasePTS == nil ? 0.1 : 0.5))
         if pendingAudioFrames >= threshold { flushAudioBatch() }
     }
 
@@ -1463,10 +1637,20 @@ final class Player {
     func flushAudioBatch() {
         let frames = pendingAudioFrames
         guard frames > 0, let pts = pendingAudioPTS else { return }
+        // Defer (keep pending intact) while main rewires the graph
+        // or the engine is stopped / node detached: play/schedule
+        // then throws an AVAudioPlayerNode NSException. The next
+        // flush (threshold/EOF/stall) schedules it after the rebuild;
+        // a resync seek discards it via resetAfterSeek if stale.
+        lock.lock(); let configuring = audioConfigDepth > 0; lock.unlock()
+        guard !configuring, engine.isRunning, node.engine != nil else { return }
         let pcm = pendingAudio
         pendingAudio = Data(); pendingAudioFrames = 0; pendingAudioPTS = nil
         guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFormat,
-                                            frameCapacity: AVAudioFrameCount(frames)) else { return }
+                                            frameCapacity: AVAudioFrameCount(frames)) else {
+            pendingAudio = pcm; pendingAudioFrames = frames; pendingAudioPTS = pts
+            return
+        }
         buffer.frameLength = AVAudioFrameCount(frames)
         pcm.withUnsafeBytes { raw in
             let flt = raw.baseAddress!.assumingMemoryBound(to: Float.self)
@@ -1475,7 +1659,18 @@ final class Player {
                 for i in 0..<frames { dst[i] = flt[i * 2 + ch] }
             }
         }
+        // Check + play + schedule under lock: beginAudioConfig()
+        // (main) waits for this section, so surgery cannot start
+        // between the check and scheduleBuffer.
         lock.lock()
+        guard audioConfigDepth == 0, engine.isRunning,
+              node.engine != nil else {
+            // Surgery began while building the buffer: restore the
+            // batch (decode thread only, nothing appended meanwhile).
+            pendingAudio = pcm; pendingAudioFrames = frames
+            pendingAudioPTS = pts
+            lock.unlock(); return
+        }
         if audioBasePTS == nil {
             audioBasePTS = pts
             audioStartSample = 0
@@ -1486,8 +1681,8 @@ final class Player {
             wallStart = Date()
         }
         scheduledSamples += Int64(frames)
-        lock.unlock()
         node.scheduleBuffer(buffer, completionHandler: nil)
+        lock.unlock()
     }
 
     func discardPendingAudio() {
@@ -1571,6 +1766,9 @@ final class Player {
         return lines.joined(separator: "\n")
     }
 
+    var isMovTextSubtitle: Bool {
+        sCtx?.pointee.codec_id == AV_CODEC_ID_MOV_TEXT
+    }
     // mov_text (tx3g) marks cue end with an EMPTY sample between cues.
     // Truncate any cue still open at that time instead of letting it
     // linger to its packet-duration / fallback end (sync drift).
@@ -1591,7 +1789,7 @@ final class Player {
         var got: Int32 = 0
         let r = avcodec_decode_subtitle2(sCtx, &sub, &got, pkt)
         guard r >= 0, got != 0 else {
-            if pktStart >= 0 { endCues(at: pktStart) } // empty sample = cue end
+            if pktStart >= 0, isMovTextSubtitle { endCues(at: pktStart) } // mov_text empty sample = cue end
             if subLogCount < 5 {
                 subLogCount += 1
                 print("RyuMetal sub: decode r=\(r) got=\(got) stream=\(sStream)"); fflush(stdout)
@@ -1646,12 +1844,16 @@ final class Player {
             print("RyuMetal sub cue stream=\(sStream) rects=\(sub.num_rects) types=\(rectTypes) start=\(start) end=\(end) clock=\(clock()) text=\"\(text.prefix(60))\"")
             fflush(stdout)
         }
-        guard !text.isEmpty else { endCues(at: start); return }
+        guard !text.isEmpty else { if isMovTextSubtitle { endCues(at: start) }; return }
         lock.lock()
-        // A cue never outlives the next cue's start (mov_text packet
-        // duration is often 0 or spans the gap to the next sample).
-        for i in cues.indices where cues[i].start < start && cues[i].end > start {
-            cues[i].end = start
+        // mov_text only: a cue never outlives the next cue's start
+        // (packet duration is often 0 or spans the gap). Other
+        // codecs (ASS/SRT) legitimately overlap cues; truncating
+        // them dropped the first of two simultaneous lines.
+        if isMovTextSubtitle {
+            for i in cues.indices where cues[i].start < start && cues[i].end > start {
+                cues[i].end = start
+            }
         }
         cues.append(SubtitleCue(start: start, end: end, text: text))
         cues.sort { $0.start < $1.start }
@@ -1665,18 +1867,28 @@ final class Player {
         if let sCtx { avcodec_flush_buffers(sCtx) }
         lock.lock()
         videoQueue.removeAll()
-        cues.removeAll()
+        cues = sStream == -2 ? externalCues : []
         audioBasePTS = nil
         finished = false
         ended = false
         lock.unlock()
         discardPendingAudio() // pre-seek samples must not leak into new position
-        node.stop()
-        if hasAudio { node.reset() }
+        lock.lock()
+        let configuring = audioConfigDepth > 0, hasAud = hasAudio
+        lock.unlock()
+        if !configuring, node.engine != nil {
+            node.stop()
+            if hasAud { node.reset() }
+        }
+        // Drain/recreate the resampler: swr holds pre-seek delay
+        // samples that would otherwise play (and offset the audio
+        // clock) at the new position. Same rate: engine untouched.
+        setupSwr()
     }
 
     func decodeLoop() {
         guard openAll(), let fmt else {
+            lock.lock(); openFailed = true; lock.unlock()
             print("RyuMetal: cannot open \(path)"); fflush(stdout); return
         }
         let pkt = av_packet_alloc()!
@@ -1708,7 +1920,9 @@ final class Player {
                     sStream = idx
                     var sc = sCtx; avcodec_free_context(&sc); sCtx = nil
                     subLogCount = 0
-                    if idx >= 0 {
+                    if idx == -2 {
+                        lock.lock(); cues = externalCues; lock.unlock()
+                    } else if idx >= 0 {
                         sCtx = openCodec(stream: idx, hw: false)
                         sTimeBase = fmt.pointee.streams![idx]!.pointee.time_base
                     }
@@ -1718,7 +1932,8 @@ final class Player {
                 av_seek_frame(fmt, -1, Int64((target + timelineOffset) * Double(AV_TIME_BASE)), AVSEEK_FLAG_BACKWARD)
                 refreshStatsMetadata()
                 resetAfterSeek()
-                wallBasePTS = target; wallStart = Date()
+                skipUntil = isPaused ? nil : target
+                lock.lock(); wallBasePTS = target; wallStart = Date(); lock.unlock()
                 if isPaused {
                     prerollTarget = target; prerollPackets = 0
                     lock.lock()
@@ -1738,7 +1953,11 @@ final class Player {
                 let ts = Int64((target + timelineOffset) * Double(AV_TIME_BASE))
                 av_seek_frame(fmt, -1, ts, AVSEEK_FLAG_BACKWARD)
                 resetAfterSeek()
-                wallBasePTS = target; wallStart = Date()
+                // Playing seek: av_seek lands on the previous keyframe;
+                // drop everything before the target instead of playing
+                // from the keyframe. Paused seeks use preroll instead.
+                skipUntil = isPaused ? nil : target
+                lock.lock(); wallBasePTS = target; wallStart = Date(); lock.unlock()
                 continue
             }
             // Lookahead backpressure (see lookaheadCap): decode ~2s
@@ -1761,17 +1980,52 @@ final class Player {
 
             let r = av_read_frame(fmt, pkt)
             if r < 0 {
-                flushAudioBatch() // EOF: schedule the final partial batch
-                prerollTarget = nil
-                lock.lock(); finished = true; pausedSeekReady = true; lock.unlock()
+                if r == -541478725 { // AVERROR_EOF: drain decoders
+                    if let vCtx {
+                        avcodec_send_packet(vCtx, nil)
+                        while avcodec_receive_frame(vCtx, frame) >= 0 {
+                            var vf = convertVideo(frame)
+                            vf?.generation = activeFrameGeneration
+                            if let vf, skipUntil == nil || vf.pts >= skipUntil! - 0.001 {
+                                lock.lock(); videoQueue.append(vf); lock.unlock()
+                            }
+                            av_frame_unref(frame)
+                        }
+                    }
+                    if let aCtx {
+                        avcodec_send_packet(aCtx, nil)
+                        while avcodec_receive_frame(aCtx, frame) >= 0 {
+                            scheduleAudio(frame); av_frame_unref(frame)
+                        }
+                    }
+                    flushAudioBatch() // schedule the final partial batch
+                    prerollTarget = nil
+                    lock.lock(); finished = true; pausedSeekReady = true; lock.unlock()
+                } else {
+                    // Read/IO error is not EOF: do not finish or auto-next.
+                    print("RyuMetal read error \(r) (not EOF)"); fflush(stdout)
+                    lock.lock(); pausedSeekReady = true; lock.unlock()
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+                if r == -541478725 {
+                    // EOF: wait for seek/track/stop instead of
+                    // re-reading/re-draining at 10Hz forever.
+                    lock.lock()
+                    eofClockCap = scheduledAudioEndLocked()
+                        ?? videoQueue.last.map { $0.pts + 0.05 }
+                        ?? clockLockedApprox()
+                    while !stopFlag && seekRequest == nil
+                        && audioSwitchRequest == nil
+                        && subtitleSwitchRequest == nil { lock.wait() }
+                    let stop = stopFlag; lock.unlock()
+                    if stop { break }
+                    continue
+                }
                 Thread.sleep(forTimeInterval: 0.1)
-                lock.lock(); let stop = stopFlag; let seek = seekRequest != nil; lock.unlock()
+                lock.lock(); let stop = stopFlag; lock.unlock()
                 if stop { break }
-                if seek { continue }
-                if finished && videoQueue.isEmpty { /* keep thread for seek */ }
                 continue
             }
-            defer { av_packet_unref(pkt) }
             if prerollTarget != nil {
                 prerollPackets += 1
                 if prerollPackets > 4000 { // no usable video frame found
@@ -1791,7 +2045,15 @@ final class Player {
                         lock.lock()
                         decodeMsAvg = decodeMsAvg == 0 ? decodeMs
                             : decodeMsAvg + (decodeMs - decodeMsAvg) * 0.05
-                        if let vf { videoQueue.append(vf) }
+                        if let vf {
+                            if let skip = skipUntil, vf.pts < skip - 0.001 {
+                                // pre-target keyframe/GOP frame: decode
+                                // for reference, never present
+                            } else {
+                                if skipUntil != nil { skipUntil = nil }
+                                videoQueue.append(vf)
+                            }
+                        }
                         lock.unlock()
                         if let pt = prerollTarget, let vf, vf.isComplete, vf.pts >= pt - 0.001 {
                             // Present frame (last due <= target, or this
@@ -1813,6 +2075,7 @@ final class Player {
             } else if idx == sStream {
                 handleSubtitle(pkt)
             }
+            av_packet_unref(pkt)
         }
         // cleanup
         if let sws { sws_freeContext(sws) }
@@ -1925,7 +2188,10 @@ final class Player {
         lock.lock(); defer { lock.unlock() }
         if sStream < 0 { return "" }
         let t = clock - subtitleDelay // +delay = subtitles shown later
-        return cues.last(where: { t >= $0.start && t <= $0.end })?.text ?? ""
+        // Overlapping cues (ASS signs + dialogue, dual lines) all
+        // show, start order, one per line.
+        return cues.filter { t >= $0.start && t <= $0.end }
+            .map(\.text).joined(separator: "\n")
     }
     var isFinishedDrained: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -1956,6 +2222,10 @@ struct GraphNode {
     var cost: Double
     var quality: Double
     var execute: (MTLCommandBuffer) -> Bool
+    // Peak-pass work label, read by the executor right after
+    // execute returns (before commit) and captured into the
+    // completion handler: what this node actually encoded.
+    var workLabel: (() -> String)? = nil
 }
 
 // Topological executor + texture pool + per-node GPU timing EMA.
@@ -1968,8 +2238,14 @@ struct GraphNode {
 final class FrameGraph {
     private let lock = NSLock()
     private var timingEMA: [String: Double] = [:] // guarded by lock
+    // Decaying recent peak per node: the EMA is a per-draw mean and
+    // hides the spike draw (once-per-pair scaler encode + gen slot
+    // build + post stacking past one vsync). Peak decays 2% per
+    // sample so it reads as "worst recent draw", not session max.
+    private var timingPeak: [String: Double] = [:] // guarded by lock
     private var lastOrder: [String] = []          // guarded by lock
     private var lastPlanNames: Set<String> = []   // guarded by lock
+    private var lastFusedNames: Set<String> = []  // guarded by lock
     private var lastCycleFallback = false         // guarded by lock
     private var lastActive = false                // guarded by lock
     private var loggedCycleFallback = false       // guarded by lock
@@ -2039,6 +2315,7 @@ final class FrameGraph {
             $0.fusedInto != nil ? "\($0.name)(fused)" : $0.name
         }
         lastPlanNames = Set(nodes.map(\.name))
+        lastFusedNames = Set(nodes.filter { $0.fusedInto != nil }.map(\.name))
         lastCycleFallback = fallback
         let shouldLog = fallback && !loggedCycleFallback
         if fallback { loggedCycleFallback = true }
@@ -2056,14 +2333,258 @@ final class FrameGraph {
         lock.lock(); lastActive = active; lock.unlock()
     }
 
-    // Run nodes in the given (planned) order, one command buffer
-    // each. onNodeMs fires from completion handlers with each node's
-    // GPU time; the same value feeds the per-node EMA here.
+    // Command-buffer evidence (Log): shared = graph nodes in
+    // one buffer, sampled = per-node ms from counter samples
+    // inside that buffer, fallback = samples unavailable/
+    // invalid so only the shared total was reported, split =
+    // legacy one-buffer-per-node (no longer used by draw).
+    private var cbSharedCount = 0 // lock
+    private var cbSampledNodeCount = 0 // lock
+    private var cbSampleFallbackCount = 0 // lock
+    private var cbSplitCount = 0 // lock
+    private var sampleBufferPool: [MTLCounterSampleBuffer] = [] // lock
+    func cbStatsLine() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return "shared \(cbSharedCount) buffers, sampled nodes "
+            + "\(cbSampledNodeCount), sample fallback "
+            + "\(cbSampleFallbackCount), split \(cbSplitCount)"
+    }
+    // One EMA/peak update for a node or a shared chunk
+    // ("shared:scaler+warp"). Chunks are distinct keys: draw
+    // executes the graph in two shared buffers, and reporting
+    // both as plain "shared" mixed their EMAs/peaks into a
+    // number that was neither chunk, while per-pass lines
+    // showed scaler/warp/post 0.00 (never sampled on Apple
+    // silicon). Chunk totals are the honest per-buffer number.
+    private func noteTiming(_ name: String, _ ms: Double) {
+        lock.lock()
+        let prev = timingEMA[name] ?? 0
+        timingEMA[name] = prev == 0 ? ms : prev + (ms - prev) * 0.05
+        timingPeak[name] = max(ms, (timingPeak[name] ?? 0) * 0.98)
+        lock.unlock()
+    }
+
+    // Run nodes in the given (planned) order.
+    // sharedBuffer: all nodes encode into ONE command buffer
+    // (buffer boundaries per draw drain the GPU pipeline on a
+    // saturated queue; Stats-on split buffers were measuring
+    // a scheduling shape Stats-off never ran). timedShared
+    // (Stats on): per-node ms come from MTLCounterSampleBuffer
+    // timestamps sampled between nodes inside the shared
+    // buffer ONLY where dispatch-boundary sampling exists
+    // (not Apple silicon; there the counted fallback is the
+    // shared total), calibrated CPU<->GPU via sampleTimestamps +
+    // mach timebase, validated against the buffer's own
+    // gpuStart/End span; invalid/unavailable samples fall
+    // back to one "shared:<nodes>" chunk total (counted),
+    // never invented per-node numbers. Untimed shared
+    // reports the same chunk total only.
     @discardableResult
+    // onNodeMs(name, busyMs, gpuStart, gpuEnd): start/end let the
+    // caller separate GPU busy from queue wait / idle-in-frame.
     func execute(_ nodes: [GraphNode], queue: MTLCommandQueue,
-                 onNodeMs: @escaping (String, Double) -> Void) -> [String: Bool] {
+                 sharedBuffer: Bool = false,
+                 device: MTLDevice? = nil,
+                 timedShared: Bool = false,
+                 onNodeMs: @escaping (String, Double, Double, Double, String) -> Void) -> [String: Bool] {
         lock.lock(); let planNames = lastPlanNames; lock.unlock()
         var results: [String: Bool] = [:]
+        if sharedBuffer {
+            guard let cmd = queue.makeCommandBuffer() else {
+                for node in nodes { results[node.name] = false }
+                return results
+            }
+            // Counter sample buffer for per-node attribution.
+            var sampleBuffer: MTLCounterSampleBuffer? = nil
+            // Encoder sampleCounters is a DISPATCH-boundary
+            // sample. Apple-silicon GPUs support only
+            // atStageBoundary (pass-descriptor attachments),
+            // so gating on atStageBoundary here passed on M4
+            // and Metal asserted/aborted in sampleAt on the
+            // first timed graph draw (crash 2026-12-28
+            // 09:05, open file, Stats on). Gate on the
+            // boundary this API actually requires; where
+            // unsupported, counted fallback reports the
+            // shared-buffer total, never invented per-node ms.
+            if timedShared, let device,
+               device.supportsCounterSampling(.atDispatchBoundary) {
+                // Pooled: allocating a sample buffer per chunk
+                // per draw would tax the peak being measured.
+                lock.lock()
+                if let idx = sampleBufferPool.firstIndex(where: {
+                    $0.sampleCount >= nodes.count + 1
+                }) {
+                    sampleBuffer = sampleBufferPool.remove(at: idx)
+                }
+                lock.unlock()
+                if sampleBuffer == nil,
+                   let counterSet = device.counterSets?.first(where: {
+                       $0.name
+                           == MTLCommonCounterSet.timestamp.rawValue
+                   }) {
+                    let desc = MTLCounterSampleBufferDescriptor()
+                    desc.counterSet = counterSet
+                    desc.sampleCount = max(8, nodes.count + 1)
+                    desc.storageMode = .shared
+                    desc.label = "RyuMetal graph node timing"
+                    sampleBuffer = try? device
+                        .makeCounterSampleBuffer(descriptor: desc)
+                }
+            }
+            var sampledNodes: [(name: String, label: String)] = []
+            // Sampling lives on an encoder, not the buffer:
+            // empty compute encoder per sample point. Barrier
+            // = prior node complete before timestamp; nodes
+            // already serialize on data dependencies.
+            func sampleAt(_ index: Int) {
+                guard let sampleBuffer,
+                      index >= 0, index < sampleBuffer.sampleCount,
+                      let enc = cmd.makeComputeCommandEncoder()
+                else { return }
+                enc.sampleCounters(sampleBuffer: sampleBuffer,
+                                   sampleIndex: index,
+                                   barrier: true)
+                enc.endEncoding()
+            }
+            if sampleBuffer != nil { sampleAt(0) }
+            for node in nodes {
+                if let target = node.fusedInto, planNames.contains(target) {
+                    results[node.name] = true
+                    continue
+                }
+                results[node.name] = node.execute(cmd)
+                if sampleBuffer != nil {
+                    sampledNodes.append(
+                        (node.name, node.workLabel?() ?? node.name))
+                    sampleAt(sampledNodes.count)
+                }
+            }
+            let sharedLabel = nodes.compactMap { $0.workLabel?() }
+                .joined(separator: " | ")
+            // Distinct chunk identity from the nodes actually
+            // executed in this buffer (fused nodes excluded:
+            // their work is inside the target node's kernel).
+            let sharedName = "shared:" + nodes.filter { node in
+                if let target = node.fusedInto,
+                   planNames.contains(target) { return false }
+                return true
+            }.map(\.name).joined(separator: "+")
+            lock.lock(); cbSharedCount += 1; lock.unlock()
+            // CPU<->GPU timestamp calibration anchors.
+            var cpu0: MTLTimestamp = 0, gpu0: MTLTimestamp = 0
+            if sampleBuffer != nil, let device {
+                (cpu0, gpu0) = device.sampleTimestamps()
+            }
+            let timedNodes = sampledNodes
+            cmd.addCompletedHandler { [weak self] buf in
+                let totalMs = (buf.gpuEndTime - buf.gpuStartTime) * 1000
+                guard totalMs >= 0, totalMs < 1000 else {
+                    if let self, let sampleBuffer {
+                        self.lock.lock()
+                        if self.sampleBufferPool.count < 8 {
+                            self.sampleBufferPool.append(sampleBuffer)
+                        }
+                        self.lock.unlock()
+                    }
+                    return
+                }
+                // Resolve per-node samples when available.
+                if let self, let sampleBuffer, let device,
+                   !timedNodes.isEmpty,
+                   let data = try? sampleBuffer.resolveCounterRange(
+                       0..<(timedNodes.count + 1)),
+                   data.count >= (timedNodes.count + 1)
+                       * MemoryLayout<MTLCounterResultTimestamp>.stride {
+                    let (cpu1, gpu1) = device.sampleTimestamps()
+                    var info = mach_timebase_info_data_t()
+                    mach_timebase_info(&info)
+                    let nsPerCpuTick = info.denom > 0
+                        ? Double(info.numer) / Double(info.denom) : 1
+                    let stamps = data.withUnsafeBytes {
+                        Array($0.bindMemory(
+                            to: MTLCounterResultTimestamp.self))
+                    }
+                    var nodeMs: [Double] = []
+                    var valid = cpu1 > cpu0 && gpu1 > gpu0
+                        && stamps.count > timedNodes.count
+                    if valid {
+                        let cpuPerGpu = Double(cpu1 - cpu0)
+                            / Double(gpu1 - gpu0)
+                        for i in timedNodes.indices {
+                            let a = stamps[i].timestamp
+                            let b = stamps[i + 1].timestamp
+                            if a == UInt64.max || b == UInt64.max
+                                || b < a {
+                                valid = false; break
+                            }
+                            nodeMs.append(Double(b - a) * cpuPerGpu
+                                          * nsPerCpuTick / 1_000_000)
+                        }
+                    }
+                    let sampledTotal = nodeMs.reduce(0, +)
+                    if valid, sampledTotal >= 0,
+                       sampledTotal <= totalMs * 1.5 + 1 {
+                        for (i, node) in timedNodes.enumerated() {
+                            self.noteTiming(node.name, nodeMs[i])
+                        }
+                        self.lock.lock()
+                        self.cbSampledNodeCount += timedNodes.count
+                        self.lock.unlock()
+                        var offsetMs = 0.0
+                        for (i, node) in timedNodes.enumerated() {
+                            let start = buf.gpuStartTime
+                                + offsetMs / 1000
+                            offsetMs += nodeMs[i]
+                            onNodeMs(node.name, nodeMs[i], start,
+                                     buf.gpuStartTime
+                                         + offsetMs / 1000,
+                                     node.label)
+                        }
+                        // Inter-node/sample remainder stays in
+                        // whole-frame busy accounting.
+                        let remainder = totalMs - sampledTotal
+                        self.lock.lock()
+                        if self.sampleBufferPool.count < 8 {
+                            self.sampleBufferPool.append(sampleBuffer)
+                        }
+                        self.lock.unlock()
+                        if remainder > 0.01 {
+                            self.noteTiming(
+                                "\(sharedName):remainder", remainder)
+                            onNodeMs("\(sharedName):remainder",
+                                     remainder,
+                                     buf.gpuStartTime
+                                         + offsetMs / 1000,
+                                     buf.gpuEndTime, sharedLabel)
+                        }
+                        return
+                    }
+                    self.lock.lock()
+                    self.cbSampleFallbackCount += 1
+                    self.lock.unlock()
+                } else if timedShared {
+                    self?.lock.lock()
+                    self?.cbSampleFallbackCount += 1
+                    self?.lock.unlock()
+                }
+                if let self, let sampleBuffer {
+                    self.lock.lock()
+                    if self.sampleBufferPool.count < 8 {
+                        self.sampleBufferPool.append(sampleBuffer)
+                    }
+                    self.lock.unlock()
+                }
+                // Shared-buffer total under its chunk name, so
+                // Graph ms / GPU passes / peak lines report the
+                // two chunks separately instead of 0.00 per-pass.
+                self?.noteTiming(sharedName, totalMs)
+                onNodeMs(sharedName, totalMs, buf.gpuStartTime,
+                         buf.gpuEndTime, sharedLabel)
+            }
+            cmd.commit()
+            return results
+        }
+        lock.lock(); cbSplitCount += 1; lock.unlock()
         for node in nodes {
             if let target = node.fusedInto, planNames.contains(target) {
                 results[node.name] = true // fused: already in target kernel
@@ -2075,17 +2596,13 @@ final class FrameGraph {
             }
             results[node.name] = node.execute(cmd)
             let name = node.name
+            let label = node.workLabel?() ?? name
             cmd.addCompletedHandler { [weak self] buf in
                 let ms = (buf.gpuEndTime - buf.gpuStartTime) * 1000
                 guard ms >= 0, ms < 1000 else { return }
-                if let self {
-                    self.lock.lock()
-                    let prev = self.timingEMA[name] ?? 0
-                    self.timingEMA[name] = prev == 0 ? ms
-                        : prev + (ms - prev) * 0.05
-                    self.lock.unlock()
-                }
-                onNodeMs(name, ms)
+                self?.noteTiming(name, ms)
+                onNodeMs(name, ms, buf.gpuStartTime, buf.gpuEndTime,
+                         label)
             }
             cmd.commit()
         }
@@ -2128,23 +2645,46 @@ final class FrameGraph {
         lock.unlock()
     }
 
+    // Per-node timing snapshot for the Log baseline comparison.
+    func timingSnapshot() -> (ema: [String: Double],
+                               peak: [String: Double]) {
+        lock.lock(); defer { lock.unlock() }
+        return (timingEMA, timingPeak)
+    }
     func statsLine(enabled: Bool) -> String {
         if !enabled { return "Graph: off" }
         lock.lock()
-        let order = lastOrder, ema = timingEMA, active = lastActive
+        let order = lastOrder, ema = timingEMA, peak = timingPeak
+        let active = lastActive
         let cycle = lastCycleFallback
         let hits = poolHits, misses = poolMisses
+        let fusedNames = lastFusedNames
         let pooled = freeTextures.values.reduce(0) { $0 + $1.count }
         lock.unlock()
         if order.isEmpty {
             return "Graph: on (no SDR root draw yet) | pool \(hits) hit/\(misses) miss"
         }
-        let msNames = ema["warp+post"] != nil
+        // Shared-chunk totals (timedShared fallback, the Apple
+        // silicon norm) after any sampled per-node names: the
+        // two chunks are the measured units, labelled as such
+        // instead of absent/0.00 per-node ms.
+        let chunkNames = ema.keys
+            .filter { $0.hasPrefix("shared:") }.sorted()
+        let msNames = (ema["warp+post"] != nil
             ? ["scaler", "warp", "warp+post", "blurAccum"]
-            : ["scaler", "warp", "post", "blurAccum"]
-        let ms = msNames
+            : ["scaler", "warp", "post", "blurAccum"]) + chunkNames
+        // Fused nodes (blurMix/blurAccum inside warp+post) have no
+        // own GPU time; their cost is inside the target node's ms.
+        // Showing a stale EMA from before fusion would double-count.
+        // Mean (peak): peak = worst recent draw for that node.
+        // scaler mean 2.6 peak ~11 = encode once per pair, not
+        // per draw; mean ~= peak ~= encode cost = re-encoding
+        // every draw. That distinction is the spike diagnosis.
+        let ms = msNames.filter { !fusedNames.contains($0) }
             .compactMap { name in ema[name].map {
-                "\(name) \(String(format: "%.2f", $0))" } }
+                "\(name) \(String(format: "%.2f", $0))"
+                + (peak[name].map {
+                    " (peak \(String(format: "%.2f", $0)))" } ?? "") } }
             .joined(separator: " ")
         return "Graph: on\(active ? "" : " (last draw old path)") "
             + order.joined(separator: ">")
@@ -2192,293 +2732,79 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
     var scalerMode: ScalerMode = .temporal // user/restored preference; VT-SR rejection falls back to Temporal
-    // Adaptive scaler quality (safety net only since the root cached-
-    // upscale + output-warp path; it should rarely engage now): with
-    // Smooth Blend/Flow running, Temporal
-    // MetalFX at 4K output can push GPU time past the 8.33ms vsync
-    // budget on heavy scenes (observed 13-14ms, Display dropping to
-    // ~111Hz). If GPU EMA stays >9ms for ~2s, temporarily encode with
-    // Spatial instead; restore Temporal when EMA stays <7ms for ~5s
-    // (hysteresis band 7-9ms + sustained timers = no flapping), or
-    // immediately when Smooth turns Off. scalerMode itself is never
-    // rewritten by adaptive, so resume state keeps the user's
-    // preference. A manual scaler toggle overrides adaptive for the
-    // rest of the app session.
-    var adaptiveSpatialActive = false
-    var adaptiveOverrideForSession = false
-    var adaptiveHighSince: Double? = nil // monotonic time GPU EMA first >9ms
-    var adaptiveLowSince: Double? = nil  // monotonic time GPU EMA first <7ms
-    var effectiveScalerMode: ScalerMode {
-        // Governor stage 3 (or legacy adaptive) : Temporal -> Spatial.
-        // User preference in scalerMode is never rewritten.
-        (scalerMode == .temporal
-            && ((adaptiveSpatialActive && smoothMode != .off)
-                || (governorEnabled && governorLevel >= 3)))
-            ? .spatial : scalerMode
+    // No auto quality degrade (removed 2026-12-28, Ryu: it masked
+    // the problem instead of fixing it). Effective scaler / blur /
+    // post / Smooth / detail are always the user's own settings;
+    // heavy scenes drop fps until the user chooses lighter
+    // settings, and Stats says so in plain words. The scaler
+    // warmup Spatial hold is NOT a degrade: it is the labelled
+    // transition hold in upscaledCached (scalerWarmupHolding),
+    // presenting deterministic Spatial for the first 24 real
+    // frames while Temporal/VT-SR history feeds in PTS order.
+    var effectiveScalerMode: ScalerMode { scalerMode }
+    var effectiveMotionBlur: MotionBlurMode { motionBlur }
+    var effectivePostParams: (sharpen: Float, deband: Float, sigmoid: Float,
+                              grain: Float, dither: Float, chroma: Float) {
+        postProfile.params
     }
-    // Quality governor: GPU budget 7.5ms at 120Hz (90% of vsync,
-    // scaled with refresh, capped 15ms). Degrade requires BOTH
-    // sustained EMA over budget AND actually missing vsync
-    // (draw fps >1.5 under refresh): GPU 7.6ms at a steady
-    // 119.9fps fits the 8.34ms interval and must not degrade
-    // (Ryu's DV8+VT test, 2026-12-26, reached L2 at full fps).
-    // One stage at a time, cheapest quality loss first:
-    //   1 motion blur off (saves the accum pass; a step down in
-    //     alpha would save nothing, the pass cost is fixed)
-    //   2 post sharpen+deband off (kernels skip neighbour taps;
-    //     sharpen amount alone would also save nothing)
-    //   3 scaler Temporal -> Spatial
-    // Restore is the reverse, one stage per sustained-headroom
-    // window. Hysteresis: degrade >budget for 1.5s, restore
-    // <budget-1.5ms for 5s, 2s cooldown after any change, so a
-    // scene hovering at the budget cannot flap. No-op stages
-    // (blur already off, Clean/Off post, Spatial/VT-SR/bypass
-    // scaler) are skipped in the same transition. Supersedes the
-    // adaptive scaler while enabled (that stays as the fallback
-    // when the governor is toggled off). Persisted globally.
-    var governorEnabled = true
-    var governorDirty = false
-    var governorLevel = 0 // 0 full ... 3 max degrade
-    // Leaky accumulators, not since-timers: a single non-qualifying
-    // draw must not reset 1.5s of evidence (VRR flicker did exactly
-    // that, 2026-12-26: GPU 17.36ms, Draw 96.9, Governor stayed L0).
-    var governorHighAccum: Double = 0
-    var governorLowAccum: Double = 0
-    var governorLastCheck: Double = 0
-    var governorCooldownUntil: Double = 0
+    var effectiveSmoothName: String { smoothMode.name }
     // Nominal vsync interval + missed-vsync fraction from the
     // presented-interval ring. refreshInterval EMA follows missed
     // intervals (16.69ms), so refreshHz sinks toward drawFPS under
-    // VRR and "draw < refresh-1.5" flickers. Nominal = p10 of ring
-    // (8.34ms at 119.88Hz even while missing; 16.67 on a 60Hz panel).
-    var govNominalMs: Double = 0
-    var govMissedFrac: Double = 0
-    var govRingCheckedAt: Double = 0
-    var governorBudgetMs: Double {
-        govNominalMs > 0 ? min(15, max(4, govNominalMs * 0.9))
+    // VRR. Nominal = p10 of ring (8.34ms at 119.88Hz even while
+    // missing; 16.67 on a 60Hz panel). Kept for Stats/Log human
+    // verdict and spread admission (scheduling, not quality).
+    var perfNominalMs: Double = 0
+    var perfMissedFrac: Double = 0
+    var perfRingCheckedAt: Double = 0
+    var perfRingReady = false // ring has >=30 intervals (evidence usable)
+    // One home for nominal/missed-vsync evidence (4Hz from the
+    // presented-interval ring), shared by Stats and spread
+    // admission so neither reads a stale ring.
+    func refreshMissedVsyncStats(now: Double) {
+        guard now - perfRingCheckedAt >= 0.25 else { return }
+        gpuStatsLock.lock()
+        let intervals = presentedIntervals
+        gpuStatsLock.unlock()
+        guard intervals.count >= 30 else { perfRingReady = false; return }
+        perfRingCheckedAt = now
+        perfRingReady = true
+        let recent = Array(intervals.suffix(240)).sorted()
+        perfNominalMs = recent[max(0, recent.count / 10)]
+        let missLine = perfNominalMs * 1.5
+        perfMissedFrac = Double(recent.filter { $0 > missLine }.count)
+            / Double(recent.count)
+    }
+    // Frame-interval budget for the human verdict wording only
+    // (90% of nominal, capped): nothing acts on it automatically.
+    var perfBudgetMs: Double {
+        perfNominalMs > 0 ? min(15, max(4, perfNominalMs * 0.9))
             : (refreshInterval > 0
                 ? min(15, max(4, refreshInterval * 900)) : 7.5)
     }
-    var governorButtonTitle: String {
-        if !governorEnabled { return "Gov" }
-        return governorLevel > 0 ? "Gov:L\(governorLevel)" : "Gov\u{2713}"
-    }
-    var effectiveMotionBlur: MotionBlurMode {
-        (governorEnabled && governorLevel >= 1) ? .off : motionBlur
-    }
-    // Post params with governor stage 2 applied. Only the three
-    // uniform-building sites use this; chroma/grain eligibility
-    // keeps reading postProfile.params (unchanged by governor).
-    var effectivePostParams: (sharpen: Float, deband: Float, sigmoid: Float,
-                              grain: Float, dither: Float, chroma: Float) {
-        var pp = postProfile.params
-        if governorEnabled && governorLevel >= 2 {
-            pp.sharpen = 0; pp.deband = 0
-        }
-        return pp
-    }
-    func governorStageApplicable(_ level: Int) -> Bool {
-        switch level {
-        case 1: return motionBlur != .off
-        case 2: return postProfile.params.sharpen > 0
-                    || postProfile.params.deband > 0
-        case 3: return scalerMode == .temporal && !scalerBypass
-        default: return false
-        }
-    }
-    func governorStageName(_ level: Int) -> String {
-        switch level {
-        case 1: return "Motion Blur off"
-        case 2: return "Post sharpen/deband off"
-        case 3: return "Scaler Spatial"
-        default: return "Full quality"
-        }
-    }
-    func resetGovernor() {
-        governorLevel = 0
-        governorHighAccum = 0; governorLowAccum = 0
-        governorCooldownUntil = 0
-    }
-    // Per draw, after scalerBypass is known (stage 3 applicability).
-    func updateGovernor(now: Double) {
-        guard governorEnabled, staticFrame == nil,
-              let player, !player.isPaused else {
-            governorHighAccum = 0; governorLowAccum = 0
-            governorLastCheck = now
-            return
-        }
-        gpuStatsLock.lock(); let gpuAvg = gpuMsAvg
-        let intervals = presentedIntervals; gpuStatsLock.unlock()
-        guard gpuAvg > 0 else { governorLastCheck = now; return }
-        // Refresh nominal/missed evidence at 4Hz from the ring.
-        if now - govRingCheckedAt >= 0.25, intervals.count >= 30 {
-            govRingCheckedAt = now
-            let recent = Array(intervals.suffix(240)).sorted()
-            govNominalMs = recent[max(0, recent.count / 10)]
-            let missLine = govNominalMs * 1.5
-            govMissedFrac = Double(recent.filter { $0 > missLine }.count)
-                / Double(recent.count)
-        }
-        let budget = governorBudgetMs
-        let nominalHz = govNominalMs > 0 ? 1000.0 / govNominalMs
-            : (refreshInterval > 0 ? 1.0 / refreshInterval : 120)
-        // Missing vsync = presented intervals actually spanning
-        // >1.5 nominal periods, or draw rate well under nominal.
-        // GPU 9.99ms at Draw 119.8/p99 8.34: missed ~0, no degrade
-        // (preserved 2026-12-26 fix). GPU 17.36/Draw 96.9/p99 16.69:
-        // missed ~19%, degrade.
-        let missingVsync = govMissedFrac > 0.02
-            || (drawFPS > 0 && drawFPS < nominalHz - 4)
-        let healthyFPS = govMissedFrac < 0.005
-            && drawFPS >= nominalHz - 1.5
-        let dt = governorLastCheck > 0
-            ? min(0.1, max(0, now - governorLastCheck)) : 0
-        governorLastCheck = now
-        if gpuAvg > budget && missingVsync {
-            governorLowAccum = 0
-            governorHighAccum += dt
-            guard governorHighAccum >= 1.5,
-                  now >= governorCooldownUntil else { return }
-            var next = governorLevel + 1
-            while next <= 3 && !governorStageApplicable(next) { next += 1 }
-            governorHighAccum = 0
-            guard next <= 3 else { return } // already max useful degrade
-            governorLevel = next
-            governorCooldownUntil = now + 2
-            if next == 3 { needsTemporalReset = true }
-            accumValid = false
-            print(String(format: "RyuMetal governor: L%d %@ (GPU EMA %.2fms > budget %.2fms, draw %.1ffps, missed %.0f%%)",
-                         next, governorStageName(next), gpuAvg, budget,
-                         drawFPS, govMissedFrac * 100))
-            fflush(stdout)
-            onOSD?(String(format: "Governor L%d: %@ (GPU %.1fms)",
-                          next, governorStageName(next), gpuAvg))
-        } else if gpuAvg < budget - 1.5
-                    || (healthyFPS && govNominalMs > 0
-                        && gpuAvg < govNominalMs) {
-            // Restore on real headroom, or on sustained full fps
-            // with GPU inside the nominal interval (a degrade that
-            // fixed fps must not stick in the hysteresis band).
-            governorHighAccum = max(0, governorHighAccum - dt * 0.5)
-            guard governorLevel > 0 else { governorLowAccum = 0; return }
-            governorLowAccum += dt
-            guard governorLowAccum >= 5,
-                  now >= governorCooldownUntil else { return }
-            var next = governorLevel - 1
-            while next > 0 && !governorStageApplicable(next + 1) { next -= 1 }
-            governorLevel = next
-            governorLowAccum = 0
-            governorCooldownUntil = now + 2
-            if next < 3 { needsTemporalReset = true }
-            accumValid = false
-            print(String(format: "RyuMetal governor: restore L%d (GPU EMA %.2fms < %.2fms)",
-                         next, gpuAvg, budget - 1.5))
-            fflush(stdout)
-            onOSD?(next == 0 ? "Governor: Full quality restored"
-                             : "Governor L\(next): \(governorStageName(next))")
-        } else {
-            // Hysteresis band: evidence decays, never hard-resets.
-            governorHighAccum = max(0, governorHighAccum - dt * 0.5)
-            governorLowAccum = max(0, governorLowAccum - dt * 0.5)
-        }
-    }
-    func toggleGovernor() -> String {
-        governorEnabled.toggle()
-        governorDirty = true
-        resetGovernor()
-        accumValid = false
-        cachedFrameTexture = nil; cachedFrameKey = nil
-        cacheCandidateKey = nil; cacheCandidateCount = 0
-        saveState()
-        print("RyuMetal governor -> \(governorEnabled ? "on" : "off")")
-        fflush(stdout)
-        return governorEnabled
-            ? String(format: "Governor: On (budget %.1fms)", governorBudgetMs)
-            : "Governor: Off (full quality)"
-    }
     var scalerButtonTitle: String {
         if scalerBypass || forceScalerBypass { return "Byp" }
-        if (adaptiveSpatialActive || (governorEnabled && governorLevel >= 3))
-            && effectiveScalerMode == .spatial { return "Spat*" }
-        if scalerMode == .vtsr && !vtSRFallbackReason.isEmpty { return "VT-SR*" }
+        if scalerMode == .vtsr && !vtSRFallbackReason.isEmpty {
+            return bicubicSmoothingEnabled ? "VT-SR*+B" : "VT-SR*"
+        }
+        let base: String
         switch effectiveScalerMode {
-        case .temporal: return "Temp"
-        case .spatial: return "Spat"
-        case .vtsr: return "VT-SR"
-        }
-    }
-    // Evaluated per draw (after scalerBypass is known). OSD on both
-    // transitions; Smooth-Off restore is silent here because the Smooth
-    // toggle already shows its own OSD.
-    func updateAdaptiveScaler(now: Double) {
-        if governorEnabled {
-            // Governor owns degrade/restore (incl. Temporal->Spatial
-            // at stage 3); adaptive would double-OSD the same move.
-            if adaptiveSpatialActive {
-                adaptiveSpatialActive = false
-                needsTemporalReset = true
-            }
-            adaptiveHighSince = nil; adaptiveLowSince = nil
-            return
-        }
-        if smoothMode == .off {
-            if adaptiveSpatialActive {
-                adaptiveSpatialActive = false
-                needsTemporalReset = true
-                print("RyuMetal adaptive scaler: Temporal restored (Smooth Off)")
-                fflush(stdout)
-            }
-            adaptiveHighSince = nil; adaptiveLowSince = nil
-            return
-        }
-        guard !adaptiveOverrideForSession, scalerMode == .temporal,
-              !temporalFailed, staticFrame == nil else {
-            adaptiveHighSince = nil; adaptiveLowSince = nil
-            return
-        }
-        gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
-        if !adaptiveSpatialActive {
-            // Only count sustained overload while actually encoding
-            // Temporal for a playing video (not bypass/paused cache).
-            guard !scalerBypass, let player, !player.isPaused else {
-                adaptiveHighSince = nil
-                return
-            }
-            if gpuAvg > 9 {
-                if let since = adaptiveHighSince {
-                    if now - since >= 2 {
-                        adaptiveSpatialActive = true
-                        adaptiveHighSince = nil; adaptiveLowSince = nil
-                        print(String(format: "RyuMetal adaptive scaler: Spatial (GPU EMA %.2fms >9ms for 2s)", gpuAvg))
-                        fflush(stdout)
-                        onOSD?("Scaler: Spatial (adaptive)")
-                    }
-                } else {
-                    adaptiveHighSince = now
-                }
-            } else {
-                adaptiveHighSince = nil
-            }
-        } else {
-            // Restore only on sustained headroom. gpuAvg==0 means no
-            // samples yet, not headroom.
-            if gpuAvg > 0 && gpuAvg < 7 {
-                if let since = adaptiveLowSince {
-                    if now - since >= 5 {
-                        adaptiveSpatialActive = false
-                        adaptiveHighSince = nil; adaptiveLowSince = nil
-                        needsTemporalReset = true
-                        print(String(format: "RyuMetal adaptive scaler: Temporal restored (GPU EMA %.2fms <7ms for 5s)", gpuAvg))
-                        fflush(stdout)
-                        onOSD?("Scaler: Temporal (adaptive)")
-                    }
-                } else {
-                    adaptiveLowSince = now
-                }
-            } else {
-                adaptiveLowSince = nil
+        case .temporal: base = "Temp"
+        case .spatial: base = "Spat"
+        case .vtsr:
+            switch vtSRDetailMode {
+            case .soft: base = "VT15"
+            case .medium: base = "VT25"
+            case .strong: base = "VT50"
+            case .detail0: base = "VT-0"
+            case .raw: base = "VTraw"
             }
         }
+        // +B = Bicubic smoothing on (scaler menu; VT-SR only, so
+        // Temporal/Spatial titles stay plain and the preference
+        // is kept for the return to VT-SR).
+        return scalerMode == .vtsr && bicubicSmoothingEnabled
+            ? base + "+B" : base
     }
     // Final-frame cache: paused/static (and repeated-frame Spatial) draws
     // blit the last rendered drawable instead of re-running the chain.
@@ -2498,6 +2824,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     var scalerTextureFormat: MTLPixelFormat = .bgra8Unorm // bgra8 SDR / rgba16Float EDR HDR
     var postPipeline: MTLComputePipelineState?
     var warpPostPipeline: MTLComputePipelineState? // graph: warp fused into post
+    var postAccumPipeline: MTLComputePipelineState? // post + blur accum write fused
+    var warpPostAccumPipeline: MTLComputePipelineState? // warp+post + blur accum fused
+    var genDetailPostPipeline: MTLComputePipelineState? // gen base+detail fused into post (no 4K apply pass)
+    var genDetailPostAccumPipeline: MTLComputePipelineState? // gen detail post + blur accum fused
+    var dummyAccumTexture: MTLTexture? // 1x1 bind target when accum variant off
     var player: Player?
     var displaySleepAssertionID: IOPMAssertionID = 0 // 0 = not held
     var srcTexture: MTLTexture?
@@ -2644,6 +2975,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Custom and the Custom definition tracks the current settings.
     // Callers saveState() right after, persisting both.
     func markManualOverride() {
+        perFileSettingsOverride = true
         templateMode = .custom
         customTemplate = currentTemplateSettings()
         appliedTemplateName = "Custom"
@@ -2664,15 +2996,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         globalSDRExpansionDefault = sdrExpansion
         globalMotionBlurDefault = motionBlur
         // Invalidate everything the individual toggles would.
-        resetGovernor()
-        adaptiveSpatialActive = false
-        adaptiveHighSince = nil; adaptiveLowSince = nil
-        needsTemporalReset = true
-        upscaledCurPTS = -1; upscaledNextPTS = -1; upscaledCacheKey = ""
-        accumValid = false
+        // Template can change scaler+smooth together: same global
+        // transition reset as the individual toggles.
+        resetTemporalStateForTransition(
+            warmup: smoothMode == .vt || smoothMode == .rife
+                || smoothMode == .flow)
         cachedFrameTexture = nil; cachedFrameKey = nil
         cacheCandidateKey = nil; cacheCandidateCount = 0
-        alphaLogCount = 0; lastAlphaPair = nil; lastAlpha = -1
+        alphaLogCount = 0
         appliedTemplateName = name
         templatePending = false
         applyEDRSurface()
@@ -2712,6 +3043,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         onOSD?(osd)
     }
     func selectTemplate(_ mode: TemplateMode) -> String {
+        perFileSettingsOverride = false // explicit template choice unfreezes per-file
         templateMode = mode
         templateDirty = true
         let osd: String
@@ -2739,6 +3071,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     // Save-current into a definition slot (Custom / Anime / 4K HDR).
     func saveCurrentAsTemplate(_ mode: TemplateMode) -> String {
+        perFileSettingsOverride = false
         let t = currentTemplateSettings()
         switch mode {
         case .custom: customTemplate = t
@@ -2779,6 +3112,95 @@ final class Renderer: NSObject, MTKViewDelegate {
     var sdrExpansionActive: Bool {
         edrActive && sdrExpansion != .off && curFrame?.isHDR != true
     }
+    // SDR->HDR expansion peak: EMA-smoothed and frozen across the
+    // slots of one real pair (2026-12-28 flicker audit). The peak
+    // used to be recomputed from live EDR headroom every vsync, so
+    // headroom jitter could pump highlight gain between the real
+    // slot and the generated slots of the same pair. Now the EMA
+    // advances once per real frame (cur PTS change, alpha 0.08,
+    // ~0.5s settle at 24fps) and every slot of the pair shares the
+    // identical applied peak. First use / mode jump / headroom
+    // collapse (>0.75) snaps; Off resets. Stats/Log show applied
+    // vs target so a pumping peak is visible in a snapshot.
+    var expansionPeakEMA: Float = 0
+    var expansionPeakTarget: Float = 0
+    var expansionPeakFrozenPTS: Double = -1
+    func appliedExpansionPeak() -> Float {
+        guard sdrExpansionActive else {
+            expansionPeakEMA = 0; expansionPeakTarget = 0
+            expansionPeakFrozenPTS = -1
+            return 0
+        }
+        let target = sdrExpansion.peak(headroom: edrHeadroom)
+        expansionPeakTarget = target
+        let pts = curFrame?.pts ?? -1
+        if expansionPeakEMA <= 1.01 || pts != expansionPeakFrozenPTS {
+            if expansionPeakEMA <= 1.01
+                || abs(target - expansionPeakEMA) > 0.75 {
+                expansionPeakEMA = target
+            } else {
+                expansionPeakEMA += (target - expansionPeakEMA) * 0.08
+            }
+            expansionPeakFrozenPTS = pts
+        }
+        return expansionPeakEMA
+    }
+    // Read-only applied/target for Stats/Log (never advances EMA).
+    var expansionPeakForStats: (applied: Float, target: Float) {
+        let target = sdrExpansionActive
+            ? sdrExpansion.peak(headroom: edrHeadroom) : 0
+        return (expansionPeakEMA > 1.01 ? expansionPeakEMA : target,
+                target)
+    }
+    // One-line settings combination for Stats + Log snapshots, so
+    // one-variable test markers are identifiable at a glance.
+    func comboText() -> String {
+        let peak = expansionPeakForStats
+        var t = "Scaler \(scalerBypass ? "Bypass" : effectiveScalerMode.label)"
+            + " | Smooth \(effectiveSmoothName)"
+            + " | Post \(postProfile.label)"
+            + " | Blur \(effectiveMotionBlur.label)"
+            + " | EDR \(edrActive ? "on" : "off")"
+            + " | Expansion \(sdrExpansion.label)"
+        if sdrExpansionActive {
+            t += String(format: " peak %.2fx applied (target %.2fx, EMA frozen/pair)",
+                        peak.applied, peak.target)
+        }
+        t += " | Graph \(graphEnabled ? "on" : "off")"
+        if scalerMode == .vtsr || bicubicSmoothingEnabled {
+            t += " | Bicubic smoothing \(bicubicSmoothingEnabled ? "on (real+gen same)" : "off")"
+        }
+        if smoothMode == .vt {
+            t += " | VT match \(vtMatchEnabled ? "on" : "Raw10 TEST")"
+                + " | VT stab \(Int((vtStabStrength * 100).rounded()))%"
+                + (vtPoolSerial
+                   ? " | VT Pool1 serial (ordered, no flicker)"
+                   : " | VT Pool2 concurrent (A/B, may flicker)")
+        }
+        if scalerMode == .vtsr {
+            t += " | VT-SR detail \(vtSRDetailMode.label)"
+        }
+        return t
+    }
+    // Plain-words VT level verdict for Stats/Log (see counters).
+    func vtLevelStatsLine() -> String {
+        genLock.lock()
+        let n = vtLevelSampleCount
+        let g = vtLevelGenMean, e = vtLevelExpectedMean
+        let d = vtLevelDeltaMean
+        genLock.unlock()
+        if n == 0 {
+            return "VT level: no samples yet (NV12 gen pairs sampled "
+                + "every 4th pair; play Smooth VT, then read delta)"
+        }
+        return String(format: "VT level: gen mean Y %.1f Cb %.1f Cr %.1f "
+                      + "vs real endpoints Y %.1f Cb %.1f Cr %.1f, "
+                      + "delta Y %+.2f Cb %+.2f Cr %+.2f codes "
+                      + "(sampled %d pairs; delta ~0 = no level shift, "
+                      + "consistent nonzero = gen shifted vs real)",
+                      g[0], g[1], g[2], e[0], e[1], e[2],
+                      d[0], d[1], d[2], n)
+    }
     var edrButtonTitle: String {
         let base = edrActive ? "EDR" : "HDR"
         switch sdrExpansion {
@@ -2798,13 +3220,51 @@ final class Renderer: NSObject, MTKViewDelegate {
     var checkpointDraw = 0
     var drawWindowStart = Date.timeIntervalSinceReferenceDate
     var gpuMsAvg: Double = 0
+    // Decaying recent GPU peaks (x0.98/draw, gpuStatsLock): total
+    // busy incl. spread work owed to the draw, and present-only
+    // (spread excluded). EMA hid the tiny-drop root (EMA 5.35ms
+    // at Draw 119.8/p99 16.69 while per-pair scaler/warp peaks
+    // stacked past the interval), so the Stats verdict and
+    // spread admission read peaks, not the average alone.
+    var gpuMsPeak: Double = 0
+    var gpuPresentMsPeak: Double = 0
     // Per-pass GPU EMA (ms), filled only while Stats is on: draw()
     // then splits into stage command buffers (scaler/warp/post/blur/
     // prep) on the same queue and times each via gpuStart/EndTime.
     // Stats off = single command buffer, zero timing overhead.
     // Guarded by gpuStatsLock.
     var gpuStageMsAvg: [String: Double] = [:]
-    final class GPUStageBox { var totalMs: Double = 0 }
+    var gpuStageMsPeak: [String: Double] = [:] // decaying recent peak, gpuStatsLock
+    // GPU busy vs wait (per draw, EMA, gpuStatsLock): busy =
+    // sum of command-buffer gpuStart->gpuEnd (gpuMsAvg); wait =
+    // first buffer gpuStart - its CPU commit time (queueing
+    // behind earlier work / drawable); idle = span first
+    // gpuStart -> last gpuEnd minus busy (gaps between stage
+    // buffers). Wait/idle are NOT GPU work: if busy is low but
+    // wait is high, the queue is backed up, not the shader.
+    var gpuWaitMsAvg: Double = 0
+    var gpuIdleMsAvg: Double = 0
+    final class GPUStageBox {
+        var totalMs: Double = 0 // busy sum, gpuStatsLock
+        var firstCommit: Double = 0 // CACurrentMediaTime of first commit
+        var firstGPUStart: Double = 0
+        var lastGPUEnd: Double = 0
+        // Record one buffer's GPU span (gpuStatsLock held).
+        func noteSpan(start: Double, end: Double) {
+            if start > 0, firstGPUStart == 0 || start < firstGPUStart {
+                firstGPUStart = start
+            }
+            if end > lastGPUEnd { lastGPUEnd = end }
+        }
+        // (waitMs, idleMs) once the final buffer completed.
+        func waitIdleMs() -> (Double, Double)? {
+            guard firstCommit > 0, firstGPUStart > 0,
+                  lastGPUEnd >= firstGPUStart else { return nil }
+            let wait = max(0, (firstGPUStart - firstCommit) * 1000)
+            let span = (lastGPUEnd - firstGPUStart) * 1000
+            return (wait, max(0, span - totalMs))
+        }
+    }
     var lastStateSave = Date.distantPast
     var hdrPipeline: MTLComputePipelineState?
     var hdrPlanarPipeline: MTLComputePipelineState? // P010 Y/UV -> tone-mapped BGRA8
@@ -2824,6 +3284,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     var curCVTextures: [CVMetalTexture] = []
     var nextCVTextures: [CVMetalTexture] = []
     var sdrPlanarPipeline: MTLComputePipelineState? // NV12/P010 SDR -> BGRA8
+    // Fused planar(+vtMatch quantize)+chroma dual-output variants
+    // (function constants vtMatch x writeChroma; see
+    // makePlanarChromaPipeline). Nil = counted fallback to the
+    // existing planar/chroma passes, never a stall.
+    var planarChromaPipeline: MTLComputePipelineState?
+    var planarChromaMatchPipeline: MTLComputePipelineState?
+    var planarMatchPipeline: MTLComputePipelineState? // quantize+planar, amt0
     var sdrConvertedCurPTS: Double = -1
     var sdrConvertedNextPTS: Double = -1
     var scalerBypass = false // input >= output: no MetalFX, post downsamples
@@ -2849,8 +3316,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     var smoothMode: SmoothMode = .off
     // Last explicit Smooth choice (button/right-click), persisted under a
     // reserved state.json key and used as the default for files with no
-    // per-file state. The 4K cap and per-file restores do NOT update it. nil = never chosen -> new files Blend
-    // (safer than Flow on live action: no warp flicker).
+    // per-file state. The 4K cap and per-file restores do NOT update it. nil = never chosen -> new files VT
+    // (see open(): globalSmoothDefault ?? .vt).
     var globalSmoothDefault: SmoothMode? = nil
     var audioOutputDeviceUID: String? = nil // per-player output override, nil = system default
     var smoothName: String { smoothMode.name }
@@ -2872,11 +3339,267 @@ final class Renderer: NSObject, MTKViewDelegate {
     var awaitingCompleteFrame = false
     var forcePresentAfterSeek = false // bypass final-frame cache for first post-seek present
     var hasPresentedGoodFrame = false
+    // Seek warmup (2026-12-28: VT-SR/Temporal fixed in steady state
+    // at Draw 119.8/p99 8.34, but flicker right after a seek, stable
+    // after a few seconds): a seek/open/track switch ends the VT
+    // interpolation + VT-SR sessions (fresh NE temporal state, no
+    // pre-seek state carried across the jump), reseeds every EMA
+    // (gen stabiliser, VT-SR/detail EMA, blur accum, expansion peak,
+    // DV smoothing, Temporal history + jitter), and presents
+    // Blend/real for the first seekWarmupPairsNeeded ordered pairs
+    // while VT computes them in PTS order (preroll). Gen frames are
+    // only presented from pair N on, so the first presented gen
+    // frame comes from a session that has already processed N
+    // ordered pairs. No stale pair can present: gen cache/epoch/
+    // generation keys already discard pre-seek pairs, and the gate
+    // covers the fresh session's settling pairs too.
+    static let seekWarmupPairsNeeded = 24 // ~1s at 24fps, 0.4s at 60
+    var seekWarmupActive = false // main thread
+    var seekWarmupAnchorPTS: Double? = nil // first post-seek pair cur PTS
+    var seekWarmupGeneration = -1
+    var seekWarmupBlendCount = 0 // gen draws held to Blend (Stats)
+    var seekWarmupCompletedPairs = 0 // ordered VT pairs done, genLock
+    var seekWarmupLastCompletedPTS: Double = -1e18 // genLock
+    var vtSessionResetCount = 0 // VT sessions ended on seek/open (Stats)
+    var vtSRSessionResetCount = 0 // VT-SR sessions ended (Stats)
+    // Scaler warmup hold (2026-12-28 Temporal seek flicker: VT-SR
+    // seek flicker fixed by ordered NE feeds + gen hold, Temporal
+    // 120Hz fixed, but Temporal still flickered right after seek).
+    // Cause: the gen hold presented Blend of the REAL Temporal
+    // outputs while MetalFX history/jitter accumulation was still
+    // settling -- VT-SR lookahead feeds its session ~12 frames
+    // ahead of presentation, Temporal encodes only cur/next/
+    // upcoming, so its settling outputs were the presented ones.
+    // Global fix, every scaler mode + Smooth mode: after seek/
+    // open/track/scaler switch (central transition reset) the
+    // first scalerWarmupFramesNeeded real frames are PRESENTED as
+    // deterministic Spatial (no history, no jitter -- the same
+    // base gen slots use) while Temporal/VT-SR history is fed
+    // those frames in PTS order into the cache slot, then Spatial
+    // overwrites the slot for presentation. From frame N+1 the
+    // presented Temporal/VT-SR output comes from a settled
+    // history. Spatial mode already presents Spatial, so its hold
+    // is the same mechanism with nothing to overwrite. Counted by
+    // distinct real frames fed (encode ordinal), not presented
+    // pair index or wall time: history settling is a feed count.
+    static let scalerWarmupFramesNeeded = 24 // ~1s at 24fps
+    var scalerWarmupActive = false // main thread
+    var scalerWarmupGeneration = -1
+    var scalerWarmupFedCount = 0 // distinct real frames fed this warmup
+    var scalerWarmupLastFedPTS: Double = -1e18
+    var scalerWarmupResetCount = 0 // central scaler-history resets (Stats)
+    var scalerWarmupHeldCount = 0 // real frames presented Spatial in hold (Stats)
+    var scalerWarmupFallbackCount = 0 // hold wanted, Spatial unavailable (Stats)
+    var upcomingOrderBlockedCount = 0 // upcoming precompute blocked: would jump history (Stats)
     var nextTexture: MTLTexture?
     var interpTexture: MTLTexture?
     var flowTexture: MTLTexture?
     var interpPipeline: MTLComputePipelineState?
     var outputInterpPipeline: MTLComputePipelineState? // warp/blend in output space (root Flow+Temporal fix)
+    var genDetailPipeline: MTLComputePipelineState? // half-res detail extract from upscaled pair
+    var genDetailApplyPipeline: MTLComputePipelineState? // fused bilinear gen base + detail upsample
+    var genSpatialBaseTexture: MTLTexture? // scratch: Spatial-upscaled gen phase, output-sized
+    var genDetailWarpTexture: MTLTexture? // scratch: half-res detail, current slot
+    var genDetailPrevTexture: MTLTexture? // previous slot detail (VT-SR smoothing ping-pong)
+    var genDetailSmoothValid = false // prev detail usable for EMA (reset on cut/seek/mode)
+    var genDetailSmoothKey = ""
+    var genDetailSmoothCount = 0 // VT-SR gen detail EMA applied, raw-pair fallback only (Stats)
+    var genDetailLastCurPTS: Double = -1e18 // raw-pair EMA continuity gate
+    var genDetailLastNextPTS: Double = -1e18
+    var genDetailLastAlpha: Float = -1
+    var genDetailOrderResetCount = 0 // EMA discards on slot/pair jump (Stats)
+    var realDetailExtractPipeline: MTLComputePipelineState? // half-res detail of ONE upscaled real frame
+    var realDetailExtractCount = 0 // real-frame detail extracts (Stats; ~1 per real frame)
+    var genDetailPostBlendCount = 0 // gen draws post-blending real detail (Stats)
+    var detailPreblendRemovedCount = 0 // slot builds blending detail in post tile instead of a per-slot pre-blend pass (Stats)
+    var genDetailFusedPostCount = 0 // gen slots presented via detail-fused post (Stats)
+    // Gen base Spatial upscale (2026-12-28 root mismatch fix):
+    // applied = actual MetalFX Spatial encodes of a gen slot base
+    // to output size (once per slot/pair, cached slot texture
+    // reused); bilinear fallback = Spatial unavailable, post
+    // bilinear-samples the native base (labelled, old behaviour).
+    // Compare applied vs gen slot build/hit in Stats: applied
+    // tracking builds (not draws) proves the cache holds.
+    var genBaseSpatialCount = 0
+    var genBaseSpatialFallbackCount = 0
+    // Bicubic smoothing (2026-12-28, VT-SR too sharp even at
+    // Soft15 for some content): ONE genuine Catmull-Rom bicubic
+    // soften -- box downsample to half res, Catmull-Rom bicubic
+    // upsample back, blended 50% toward that smoothed picture --
+    // applied at the SAME strength to the cached real VT-SR slot
+    // (once per real frame, in upscaledCached: stabilised / Raw /
+    // Detail0 / held / warmup-Spatial / Temporal-fallback slots
+    // all pass it) and to the cached generated-slot Spatial base
+    // (once per slot build, before detail top-up in post), so
+    // real and generated sharpness cannot alternate. Detail EMA
+    // / ordered-feed invariants are untouched: softening runs
+    // after detail stabilisation on real frames, and gen detail
+    // is extracted from the softened pair. This replaces the
+    // bicubic gen-base TEST (native gen base Catmull-Rom sampled
+    // in post, real frames unsoftened -- a different edge
+    // profile real vs gen, the flicker shape). Gen base is
+    // always the output-sized Spatial upscale again. Persisted
+    // globally (state.json "__global__", like Graph; not a
+    // template/per-file setting), default Off (Soft15 alone is
+    // the eye-approved look). Scope: SDR cached/root path;
+    // HDR/bypass/static/paused old-path draws present unsoftened
+    // real+gen alike (no alternation within that path).
+    var bicubicSmoothingEnabled = false
+    var bicubicSmoothingDirty = false // toggled, needs save with no file open
+    static let bicubicSmoothingBlend: Float = 0.5
+    var bicubicSmoothingLabel: String {
+        bicubicSmoothingEnabled ? "BicubicSmoothOn" : "BicubicSmoothOff"
+    }
+    var bicubicSmoothingPlain: String {
+        bicubicSmoothingEnabled
+            ? "On (real VT-SR + generated base both softened 50% toward a Catmull-Rom bicubic half-res resample, same strength, fused 2-pass; SDR cached path, HDR/bypass unchanged)"
+            : "Off (Soft15 default look; turn on in the scaler menu if VT-SR still looks too sharp)"
+    }
+    var bicubicRealCount = 0 // real VT-SR slots softened (Log)
+    var bicubicGenCount = 0 // generated slot bases softened (Log)
+    var bicubicFallbackCount = 0 // wanted, pipeline/texture unavailable (Log)
+    var bicubicPassCount = 0 // smoothing dispatches encoded (Log; Off must stay flat = zero cost proof)
+    var bicubicDownPipeline: MTLComputePipelineState?
+    var bicubicUpPipeline: MTLComputePipelineState?
+    var bicubicHalfTexture: MTLTexture? // half-res box downsample scratch
+    var bicubicOutTexture: MTLTexture? // ping-pong output scratch (rotated with caller slot)
+    var postDetailSkipCount = 0 // Detail0 post draws skipping detail samples (Log)
+    // Zero-loss planar+chroma fusion (2026-12-28): one native
+    // kernel writes BOTH the planar BGRA base and the Anime
+    // chroma output (tile YCbCr from the same bgra8-quantized
+    // planar RGB the two-pass chain produced), and in VT-match
+    // mode also does the 10->8 NV12 quantize in-register (no
+    // r8/rg8 scratch write+read, no second planar pass).
+    // Applied only when base AND chroma both need encoding for
+    // the PTS (partial cache hit = counted fallback, old passes
+    // run unchanged). VT input NV12 reuse is attempted first
+    // when the exact native-size GPU-prepped buffer for this
+    // PTS is still the cached one; steady-state lookahead
+    // usually makes it ineligible (counted, fused quantize is
+    // the same saving without the dependency).
+    var planarChromaFusedCount = 0 // dual-output fused encodes (Log)
+    var planarChromaPhaseFusedCount = 0 // of those, VT phase endpoints (Log)
+    var planarChromaFallbackCount = 0 // wanted, partial-cache/pipeline fallback (Log)
+    var vtMatchFusedCount = 0 // fused encodes incl. quantize (Log)
+    var vtMatchNV12ReuseCount = 0 // VT input NV12 planes reused directly (Log)
+    var vtMatchNV12ReuseMissCount = 0 // reuse checked, ineligible (Log)
+    // Chroma pre-blend: Anime chroma applied to each blend
+    // endpoint before the exact-alpha blend (real frames get
+    // chroma per frame before the scaler; gen used to get it
+    // after blending). VT phase endpoints are chroma'd once per
+    // pair and cached; real endpoints reuse chromaCached output.
+    var genChromaPreBlendCount = 0 // gen slots blended from chroma'd endpoints
+    var genChromaPreBlendFallbackCount = 0 // fell back to fused blend+chroma
+    var genPhaseChromaTextures: [MTLTexture?] = [nil, nil, nil]
+    var genPhaseChromaKey = "" // genKey|dims|amt
+    // VT-SR REAL detail stabilisation (2026-12-28 flicker root):
+    // gen detail was 50% + EMA-smoothed while real VT-SR frames
+    // showed 100% raw NE detail, and NE detail itself jumps frame
+    // to frame, so flicker survived perfect pacing (Draw 119.8,
+    // p99 8.35, detail applied 2318 smoothed 2312 fallback 0).
+    // Real frames now get the same treatment gen had: full
+    // high-frequency detail extracted at half res, EMA across real
+    // frames (scene-cut / seek reset), applied back at 50% in
+    // place of the raw detail. Gen detail then tops up the
+    // Spatial gen base from the stabilised pair at 50% (no
+    // second EMA; reduced since the Spatial-base fix).
+    var vtSRDetailExtractPipeline: MTLComputePipelineState?
+    var vtSRDetailApplyPipeline: MTLComputePipelineState?
+    var vtSRRawTexture: MTLTexture? // raw VT-SR output before stabilisation
+    var vtSRDetailDTexture: MTLTexture? // half-res raw detail, current real frame
+    var vtSRDetailSTexture: MTLTexture? // half-res EMA detail, current real frame
+    var vtSRDetailPrevTexture: MTLTexture? // half-res EMA detail, previous real frame
+    var vtSRDetailValid = false // EMA history usable (reset on cut/seek/gap)
+    var vtSRDetailLastPTS: Double = -1
+    var vtSRDetailGeneration = -1
+    var vtSRRealDetailCount = 0 // real VT-SR frames detail-stabilised (Stats)
+    var vtSRRealDetailEMACount = 0 // of those, EMA history actually blended (Stats)
+    var vtSRRealDetailFallbackCount = 0 // real VT-SR frames shown raw (Stats)
+    var vtSRDetail0Count = 0 // real VT-SR frames with detail zeroed (test mode, Stats)
+    var vtSRRawModeCount = 0 // real VT-SR frames shown raw by Raw test mode (Stats)
+    // Ordered-EMA evidence (2026-12-28 rare-flicker root): the detail
+    // EMA may only advance on the contiguous next presentation PTS.
+    // Cut/gap resets it; an out-of-order encode (upcoming precompute
+    // racing ahead, held-neighbour buffer, re-encode) is blocked from
+    // advancing it instead of silently jumping the sequence.
+    var vtSRDetailEMAOrderedCount = 0 // contiguous EMA advances (Stats)
+    var vtSRDetailEMAResetCount = 0 // EMA reseeds (Stats)
+    var vtSRDetailEMACutCount = 0 // of those, scene-cut reseeds (Stats)
+    var vtSRDetailEMAGapCount = 0 // of those, PTS-gap reseeds (Stats)
+    var vtSRDetailEMAOrderCount = 0 // out-of-order advances blocked (Stats)
+    // Discriminating flicker test (2026-12-28: stabilised VT-SR
+    // still flickers at Draw 119.8 / p99 8.35 / fallback 0).
+    // Scaler menu picks sharpness Soft15 -> Medium25 -> Strong50 -> Detail0 -> Raw (right-click cycles as a shortcut).
+    // Detail0 zeroes real AND gen detail (base only): if flicker
+    // survives Detail0 it is inherent VT-SR base / pacing, not
+    // detail; if Detail0 is clean, detail amount/smoothing is it.
+    // Raw = pre-stabilisation behaviour (real 100% raw detail,
+    // gen 25% + EMA on Spatial base). Session-only, never
+    // persisted: every launch
+    // starts Soft15 so a forgotten test mode cannot stick.
+    // Strength steps (2026-12-28, VT-SR too sharp at 50%):
+    // Soft 15% is the default; real and gen use the SAME
+    // strength so sharpness cannot alternate real/gen, and
+    // the EMA stabilisation (flicker fix) is unchanged at
+    // every step -- only how much stabilised detail is
+    // applied changes. Medium 25 / Strong 50 (old default)
+    // / Detail0 / Raw remain one menu click apart.
+    enum VTSRDetailMode: CaseIterable { case soft, medium, strong, detail0, raw
+        var next: VTSRDetailMode {
+            switch self {
+            case .soft: return .medium
+            case .medium: return .strong
+            case .strong: return .detail0
+            case .detail0: return .raw
+            case .raw: return .soft
+            }
+        }
+        // Applied stabilised-detail strength, real AND gen.
+        var strength: Float {
+            switch self {
+            case .soft: return 0.15
+            case .medium: return 0.25
+            case .strong: return 0.50
+            case .detail0, .raw: return 0
+            }
+        }
+        var isStabilised: Bool { strength > 0 }
+        var label: String {
+            switch self {
+            case .soft: return "Soft15"
+            case .medium: return "Medium25"
+            case .strong: return "Strong50"
+            case .detail0: return "Detail0"
+            case .raw: return "Raw"
+            }
+        }
+        // Scaler-menu title (plain words, checkmarked there).
+        var menuTitle: String {
+            switch self {
+            case .soft: return "Soft 15% (less sharp, default)"
+            case .medium: return "Medium 25%"
+            case .strong: return "Strong 50%"
+            case .detail0: return "Detail 0 (smoothest test)"
+            case .raw: return "Raw (sharpest test)"
+            }
+        }
+        var plain: String {
+            switch self {
+            case .soft:
+                return "Soft 15% (default, less sharp: real+gen 15% stabilised detail)"
+            case .medium:
+                return "Medium 25% (real+gen 25% stabilised detail)"
+            case .strong:
+                return "Strong 50% (old default, sharpest stabilised: real+gen 50% detail)"
+            case .detail0:
+                return "Detail0 TEST (real+gen detail zero, Spatial gen base only)"
+            case .raw:
+                return "Raw TEST (real 100% raw detail, gen Spatial base + 25% smoothed)"
+            }
+        }
+    }
+    var vtSRDetailMode: VTSRDetailMode = .soft
+    var loggedGenDetail = false
     // Root Flow+Temporal fix: chroma + MetalFX run only on real source
     // frames, cached per PTS in output-sized textures; the 120Hz
     // interpolation warp then samples the upscaled cur/next pair.
@@ -2887,19 +3610,238 @@ final class Renderer: NSObject, MTKViewDelegate {
     var upscaledNextTexture: MTLTexture?
     var upscaledCurPTS: Double = -1
     var upscaledNextPTS: Double = -1
+    var upscaledCurStabilized = false // slot holds detail-stabilised VT-SR (gen detail matching)
+    var upscaledNextStabilized = false
+    // Cache-reuse evidence (Stats): encode should track real
+    // frames, hit should track draws. If scaler ms is high while
+    // encode stays ~24/s, the cost is the once-per-real encode
+    // spike amortised over draws, not per-draw re-encoding.
+    var upscaledEncodeCount = 0
+    var upscaledCacheHitCount = 0
+    var chromaEncodeCount = 0
+    var chromaCacheHitCount = 0
+    var genSlotBuildCount = 0
+    var genSlotCacheHitCount = 0
+    // Temporal GPU spread (2026-12-28 heavy Temporal: GPU 9-11.76,
+    // Draw 95-113, scaler peak 6-8, warp 3.86-4.59 peak 11.1, post
+    // 3.68-5.95; cache upscale encode 24/s hit ~200, gen slot build
+    // 58-86/s): the present draw stacked Temporal encode + gen
+    // Spatial-base slot build + post/blur. Gen slots are now
+    // prebuilt off-present (command buffer committed after the
+    // present buffer on the same queue, so it runs in the idle gap
+    // before the next vsync and queue order guarantees the next
+    // post reads a finished slot), and the upcoming real frame's
+    // Temporal upscale is precomputed at the pair's last slot.
+    // Prebuild GPU time is NOT hidden: it is added back into the
+    // next draw's GPU busy total (pendingSpreadMs) and counted here.
+    var genSlotPrebuildCount = 0 // gen slots built off-present (Stats)
+    var spreadAdmittedCount = 0 // spread admission passed (Stats)
+    var spreadSkippedCount = 0 // spread refused (Stats)
+    var spreadRescueAdmittedCount = 0 // peak-only admission: avg fits, present peak does not (Stats)
+    var spreadStackingAdmittedCount = 0 // stacking admission: slot build itself causes present peak (Stats)
+    var spreadInFlightSkippedCount = 0 // wanted spread, refused: one already queued ahead of present (Stats)
+    var spreadInFlightCount = 0 // spread buffers committed, not completed (gpuStatsLock)
+    var spreadMandatoryAdmittedCount = 0 // mandatory slot/upcoming work admitted under load (Stats)
+    var spreadUpcomingEarlyCount = 0 // upcoming precomputed before pair last slot (Stats)
+    var spreadUpcomingCombinedCount = 0 // legacy: slot+upcoming combined buffers (removed 2026-12-28, must stay 0)
+    var spreadUpcomingDeferredCount = 0 // upcoming deferred: slot build took the spread buffer (slot deadline is next present)
+    var spreadUpcomingOversizeSkippedCount = 0 // early upcoming refused: predicted buffer > frame interval, deadline not yet last slot
+    var spreadUpcomingBlockedInFlightCount = 0 // upcoming deadline near, spread in flight (Stats)
+    var chromaTileEncodeCount = 0 // tile chroma kernel encodes, all paths (Stats)
+    var temporalDepthFormatLabel = "r32Float" // actual Temporal depth format (Stats)
+    var temporalDepthSmallCount = 0 // r16Float depth scaler creations (Stats)
+    var temporalDepthFallbackCount = 0 // r16Float rejected, r32Float used (Stats)
+    // Peak pass breakdown (Log AI DETAIL): decaying recent peak
+    // per pass WITH the work that draw actually encoded, captured
+    // from counter deltas at buffer commit (present stage/graph
+    // buffers) or spread kind (spread buffer). gpuStatsLock held
+    // at every notePeakPass call. Per-pass present peaks need
+    // Stats on (split stage buffers); Stats off records the
+    // shared/whole present total only, labelled as such.
+    struct PeakPassRecord { var ms: Double = 0; var label: String = "-" }
+    var peakPassRecords: [String: PeakPassRecord] = [:] // gpuStatsLock
+    func notePeakPass(_ key: String, _ ms: Double, _ label: String) {
+        var r = peakPassRecords[key] ?? PeakPassRecord()
+        if ms >= r.ms * 0.98 { r.ms = ms; r.label = label }
+        else { r.ms *= 0.98 }
+        peakPassRecords[key] = r
+    }
+    // Last admission prediction (main thread, Stats/Log): the
+    // numbers the admit/refuse decision actually used.
+    var spreadPresentPredMs: Double = 0
+    var spreadPredMs: Double = 0
+    var spreadNominalMs: Double = 0
+    var genSlotPrebuildMsAvg: Double = 0 // EMA, gpuStatsLock
+    var genSlotPrebuildMsPeak: Double = 0 // decaying recent peak, gpuStatsLock
+    var upcomingTemporalCount = 0 // upcoming upscales precomputed (Stats)
+    var upcomingTemporalHitCount = 0 // ...adopted by the scaler node
+    var upcomingTemporalMsAvg: Double = 0 // EMA, gpuStatsLock
+    var upcomingTemporalMsPeak: Double = 0 // decaying peak, gpuStatsLock
+    var rawConvertSkippedCount = 0 // raw SDR convert skipped, VT-match base used
+    var rawConvertSkippedKeys: [String] = [] // recent generation|PTS counted above (once per frame)
+    var pendingSpreadMs: Double = 0 // off-present GPU ms owed to next draw total, gpuStatsLock
+    // Actual MetalFX encodes by kind (session totals + per-second
+    // rates below). Temporal encode/s ~= source fps = cached per
+    // real frame; ~= draw fps = re-encoding every vsync (the
+    // Smooth-Off spike root, 2026-12-28: scaler pass 4.0-4.7ms
+    // on every one of 119.9 draws/s). Totals alone cannot show
+    // that; rates can. Rates update on the 0.5s draw-FPS window.
+    var temporalEncodeCount = 0
+    var spatialRealEncodeCount = 0
+    var ratePrevCounts: [Int] = [] // snapshot at window start
+    var upscaleEncodePerSec: Double = 0
+    var upscaleHitPerSec: Double = 0
+    var temporalEncodePerSec: Double = 0
+    var genSlotBuildPerSec: Double = 0
+    var genSlotHitPerSec: Double = 0
+    // Last draw presented Smooth-Off from the per-PTS cached
+    // upscale (Stats "(cached)" label, like rootPathActive).
+    var smoothOffCacheActive = false
+    // Half-res detail of the upscaled real pair, extracted once
+    // per real frame and cached per PTS (cur/next swap like the
+    // upscaled slots). Gen detail is then an alpha blend of the
+    // two real details inside the post tile -- no per-slot 4K
+    // pair re-read, no mip chain. Replaced the mip-band extract
+    // (2026-12-28 log: mipmapped slots + generateMipmaps raised
+    // scaler 2.41 -> 2.76-3.36 and warp 2.34-2.69 -> 2.65-2.97,
+    // GPU 7.63-8.00 -> 8.36-8.95 despite post-fused detail).
+    var realDetailCurTexture: MTLTexture?
+    var realDetailNextTexture: MTLTexture?
+    var realDetailCurPTS: Double = -1
+    var realDetailNextPTS: Double = -1
+    var realDetailKey = "" // upscaledCacheKey + detail mode
+    var upcomingDetailTexture: MTLTexture? // detail of frame after next, precomputed
+    var upcomingDetailPTS: Double = -1
     var upscaledCacheKey = "" // generation|in|out|scaler|chroma, shared by both slots
     var chromaCurTexture: MTLTexture?
     var chromaNextTexture: MTLTexture?
     var chromaCurPTS: Double = -1
     var chromaNextPTS: Double = -1
+    // Upcoming (frame after next) precompute slots: base/chroma/
+    // upscale/detail encoded off-present at the pair's last slot,
+    // adopted by the scaler/warp nodes when that frame becomes
+    // next, so the Temporal encode no longer stacks on the
+    // pair-first present draw. Keyed by PTS + upscale cache key;
+    // any seek/mode/size change discards them (invalidate + key).
+    var upcomingBaseTexture: MTLTexture?
+    var upcomingBasePTS: Double = -1
+    var upcomingBaseMatched = false // base went through VT-match quantize
+    var upcomingChromaTexture: MTLTexture?
+    var upcomingChromaPTS: Double = -1
+    var upcomingChromaAmt: Float = -1
+    var upcomingUpscaledTexture: MTLTexture?
+    var upcomingUpscaledPTS: Double = -1
+    var upcomingUpscaledKey = ""
+    var upcomingUpscaledStabilized = false
+    var upcomingGeneration = -1 // generation all upcoming slots belong to
+    var upcomingIdentity = "" // scaler/smooth/post/match/detail identity
+    var perFileSettingsOverride = false // manual/per-file only; template never freezes
     var warpTexture: MTLTexture? // output-sized interpolation result
     var scalerEncodeIndex = 0 // jitter advances per real frame encoded, not per vsync
+    // Temporal history ordered gate (main, cached-upscale path):
+    // MetalFX history is stateful too -- reset on cut/gap, and an
+    // out-of-order encode restarts history for the next in-order
+    // frame instead of polluting it.
+    var temporalLastEncodedPTS: Double = -1e18
+    var temporalLastEncodedGeneration = -1
+    var temporalCutResetCount = 0 // Stats
+    var temporalGapResetCount = 0 // Stats
+    var temporalOrderCount = 0 // out-of-order encodes contained (Stats)
     var rootPathActive = false // last draw used cached-upscale + output warp
     var loggedRootPath = false
     var loggedWarpPost = false
     var fusedInterpChromaPipeline: MTLComputePipelineState? // interp warp/blend + chroma, one pass (shared-memory tile)
     var loggedFusedInterpChroma = false
     var pairCut = false
+    // Scene-cut registry + ordered-NE invariant (2026-12-28 rare
+    // VT-SR flicker, Draw 119.9/p99 8.34/miss 0/held 0/hit 100,
+    // stabilised 1634 EMA 1618 fallback 0, VT stab reset 44,
+    // stale-skip 107, computing 12, warmup done): pacing, cache and
+    // detail counts were all clean, so the remaining discontinuity
+    // was state order. Three holes fed stateful sessions a broken
+    // sequence: (1) stale-skip/cap-skip dropped frames/pairs, then
+    // the next job fed the same NE session across the gap; (2) a
+    // scene cut reset only the detail EMA for the cur/next pair --
+    // the VT-SR and VT sessions themselves crossed the cut, and
+    // upcoming precompute encoded the first post-cut frame before
+    // pairCut for its pair existed; (3) the detail EMA advanced in
+    // encode order, so an upcoming/held/re-encoded frame could jump
+    // it out of presentation order. Global fix, every stateful
+    // session (VT-SR, VT interpolation Pool1, RIFE queue, Temporal
+    // history, detail/gen-detail/stab EMAs): jobs are fed strictly
+    // PTS-ordered and contiguous, or the session/EMA is reset
+    // (endSession + warmup feed) before the discontinuous frame --
+    // never fed across a gap, cut or backwards jump. Cuts are
+    // detected once per consecutive pair as frames enter the
+    // lookahead chain (not just cur/next) and registered by
+    // generation|first-post-cut PTS, so background jobs, upcoming
+    // precompute and Smooth Off all see the same cut. Pool2 remains
+    // the labelled concurrent A/B exception (it exists to show the
+    // flicker); the Pool1 default obeys the invariant.
+    let cutLock = NSLock()
+    var cutCheckedKeys: Set<String> = [] // generation|pts, cutLock
+    var cutBeforeKeys: Set<String> = [] // pts is first frame after a cut, cutLock
+    var cutDetectedCount = 0 // main thread (Stats)
+    var sourceFrameInterval: Double = 0 // main: lower-quartile chain delta
+    func cutKey(_ f: VideoFrame) -> String { "\(f.generation)|\(f.pts)" }
+    func isCutBefore(_ f: VideoFrame) -> Bool {
+        cutLock.lock(); defer { cutLock.unlock() }
+        return cutBeforeKeys.contains(cutKey(f))
+    }
+    // Main thread only (frameDiff locks pixel buffers). Each
+    // consecutive pair is diffed once, when it first enters a
+    // lookahead chain; registry hits make later draws free.
+    func noteCutChain(_ frames: [VideoFrame]) {
+        guard frames.count > 1 else { return }
+        let sorted = frames.sorted { $0.pts < $1.pts }
+        if sorted.count >= 3 {
+            var deltas: [Double] = []
+            for i in 1..<sorted.count {
+                let d = sorted[i].pts - sorted[i - 1].pts
+                if d > 0.001, d < 0.5 { deltas.append(d) }
+            }
+            // Lower quartile, not min: one jittered timestamp must
+            // not shrink the interval and gap-reset every frame.
+            let sortedDeltas = deltas.sorted()
+            if !sortedDeltas.isEmpty {
+                sourceFrameInterval =
+                    sortedDeltas[sortedDeltas.count / 4]
+            }
+        }
+        for i in 1..<sorted.count {
+            let a = sorted[i - 1], b = sorted[i]
+            guard a.generation == b.generation, b.pts > a.pts
+            else { continue }
+            let key = cutKey(b)
+            cutLock.lock()
+            let checked = cutCheckedKeys.contains(key)
+            cutLock.unlock()
+            if checked { continue }
+            // A PTS gap is handled by the gap reset, not diffed as
+            // a cut (the missing frames may contain the real cut).
+            let delta = b.pts - a.pts
+            let gap = sourceFrameInterval > 0
+                && delta > 1.65 * sourceFrameInterval
+            let cut = !gap && frameDiff(a, b) > 34
+            cutLock.lock()
+            cutCheckedKeys.insert(key)
+            if cut { cutBeforeKeys.insert(key) }
+            cutLock.unlock()
+            if cut { cutDetectedCount += 1 }
+        }
+        cutLock.lock()
+        if cutCheckedKeys.count > 2048 {
+            let horizon = (sorted.first?.pts ?? 0) - 2
+            func keep(_ k: String) -> Bool {
+                guard let tail = k.split(separator: "|").last,
+                      let v = Double(tail) else { return false }
+                return v >= horizon
+            }
+            cutCheckedKeys = cutCheckedKeys.filter(keep)
+            cutBeforeKeys = cutBeforeKeys.filter(keep)
+        }
+        cutLock.unlock()
+    }
     var flowReadyPair: (Double, Double)?
     var flowComputingKeys: Set<String> = [] // pairs queued/computing (2-pair lookahead)
     var flowTimes: [Double] = []
@@ -2920,11 +3862,50 @@ final class Renderer: NSObject, MTKViewDelegate {
     let flowQueue = DispatchQueue(label: "ryumetal.opticalflow", qos: .default)
     // VT / RIFE generated intermediates, computed a pair ahead like
     // Vision flow: phases [0.25, 0.5, 0.75] BGRA pixel buffers per pair.
-    let genQueue = DispatchQueue(label: "ryumetal.generated", qos: .default, attributes: .concurrent) // VT pool of 2: 55ms/pair serial cannot hold 41.7ms interval
+    let genQueue = DispatchQueue(label: "ryumetal.generated", qos: .default, attributes: .concurrent) // Pool2 A/B + RIFE concurrent queue
+    // Pool1 serial is the DEFAULT (2026-12-28 eye verdict: the
+    // Pool1 serial test showed no flickering, Draw 119.8, p99
+    // 8.35, VT avg 47.6ms, hit 99%, GPU 4.03; pool-2 flickered).
+    // Root: the 2 pool sessions are stateful and concurrent
+    // lookahead can feed pairs to a session out of PTS order
+    // (pair N on session A, N+1 on B, N+2 on whichever frees
+    // first) -- a temporal-state discontinuity that shimmered.
+    // Pool1 = cap 1 session + this FIFO serial queue for VT jobs,
+    // so one session sees pairs strictly in PTS order, at full
+    // speed (the old half-speed wording was only a test label,
+    // never a speed cap in code). Deeper lookahead/cache in
+    // maybeComputeGenerated absorb the ~47.6ms pair cost vs the
+    // 41.7ms interval at 24fps. Pool2 stays as the last
+    // right-click Stats A/B step. Session-only, always starts
+    // Pool1 so a forgotten A/B cannot stick.
+    let vtSerialGenQueue = DispatchQueue(label: "ryumetal.generated.serial", qos: .default)
+    // RIFE is stateless per pair, but the concurrent queue + semaphore
+    // let pairs acquire the model in arbitrary order; a FIFO serial
+    // queue makes RIFE obey the same PTS-ordered invariant as VT.
+    let rifeSerialGenQueue = DispatchQueue(label: "ryumetal.generated.rife.serial", qos: .default)
+    var vtPoolSerial = true // Pool1 serial default (main thread writes)
     let genLock = NSLock()
     var genCache: [String: [CVPixelBuffer]] = [:]
     var genComputingKeys: Set<String> = []
     var genEpoch = 0 // bumped on seek/open: queued lookahead work is stale
+    var genCurrentPTS: Double = -1e18 // cur pair PTS, genLock (stale-pair skip)
+    var genCurrentGeneration = -1 // genLock
+    var genStaleSkipCount = 0 // past pairs skipped, genLock (Stats)
+    // VT session ordered gate (genLock): last pair actually fed to
+    // the Pool1 session. A stale-skip, cap-skip, cut or failure
+    // breaks contiguity; the next fed pair then runs on a fresh
+    // session (vtSessionRetirePending, honoured at pool acquire)
+    // instead of feeding pre-gap/pre-cut NE state across it.
+    var vtSessionLastPairPTS: Double = -1e18
+    var vtSessionLastGeneration = -1
+    var vtSessionRetirePending = false
+    var vtOrderedCount = 0 // contiguous pairs fed (Stats)
+    var vtGapResetCount = 0 // session resets on PTS gap (Stats)
+    var vtCutResetCount = 0 // session resets on scene cut (Stats)
+    var vtCutSkipCount = 0 // cut-crossing pairs never fed (Stats)
+    var vtWarmupCount = 0 // first pairs fed after a reset (Stats)
+    var rifeOrderedCount = 0 // RIFE pairs fed in PTS order (Stats)
+    var rifeCutSkipCount = 0 // RIFE cut-crossing pairs skipped (Stats)
     func genKey(_ a: VideoFrame, _ b: VideoFrame) -> String {
         "\(smoothMode.persistenceName):\(a.generation):\(flowKey((a.pts, b.pts)))"
     }
@@ -2950,7 +3931,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     var genFailedModes: Set<String> = [] // log/fallback once per mode+reason class
     var vtProcessor: Any? = nil // legacy single session, unused by pool
-    var vtPool: [(id: Int, proc: Any, w: Int, h: Int, fmt: OSType, busy: Bool)] = [] // genLock
+    var vtPool: [(id: Int, proc: Any, w: Int, h: Int, fmt: OSType, busy: Bool, epoch: Int)] = [] // genLock; epoch = genEpoch at creation, seek retires old-epoch sessions
     var vtPoolCreating = 0 // sessions being started, genLock: reserve
     // the slot BEFORE startSession, else concurrent first jobs all
     // see count<2, create >2 wrong-dims sessions (rejected-size
@@ -2967,6 +3948,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     var vtMsAvg: Double = 0 // EMA of computeVT, guarded by genLock
     var vtPrepMsAvg: Double = 0 // EMA CPU input conversion, genLock
     var vtProcessMsAvg: Double = 0 // EMA VT process() wait, genLock
+    // VT output level check (2026-12-28 audit): sparse CPU mean of
+    // Y/Cb/Cr codes (8-bit NV12) of the 3 gen phases vs the same
+    // mean alpha-interpolated between the real endpoint inputs VT
+    // saw, sampled every 4th successful pair. A global NE level
+    // shift (gen brighter / chroma offset vs real) would alternate
+    // real/gen at 120Hz = flicker no scaler/post setting can fix.
+    // Mean is not exactly conserved under motion entering/leaving
+    // frame, so read the EMA delta across a scene: ~0 codes =
+    // no shift, a consistent nonzero delta = shift. genLock.
+    var vtLevelSampleCount = 0 // pairs sampled
+    var vtLevelPairCount = 0 // successful pairs (sample gate)
+    var vtLevelGenMean = [0.0, 0.0, 0.0] // EMA gen Y/Cb/Cr codes
+    var vtLevelExpectedMean = [0.0, 0.0, 0.0] // EMA endpoint-interp
+    var vtLevelDeltaMean = [0.0, 0.0, 0.0] // EMA gen - expected
     var vtGPUPipeline: MTLComputePipelineState? = nil // genLock
     var vtGPUPipelineFailed = false // genLock; CPU prep fallback
     var vtGPUQueue: MTLCommandQueue? = nil // genLock; dedicated so
@@ -2995,6 +3990,41 @@ final class Renderer: NSObject, MTKViewDelegate {
     // (1920x872 -> output) while the main scaler is bypassed at 4K.
     var vtSpatialScaler: MTLFXSpatialScaler?
     var vtSpatialKey = ""
+    // Dedicated Spatial scaler for gen slot bases: sharing
+    // vtSpatialScaler would recreate the scaler object whenever
+    // VT-SR real resize dims and gen base dims alternate.
+    var genBaseSpatialScaler: MTLFXSpatialScaler?
+    var genBaseSpatialKey = ""
+    // Generated-frame detail transfer (root flicker fix 2026-12-28).
+    // Root cause of the real/gen shimmer: gen phases bypassed the
+    // upscaled real pair and got their OWN Temporal history + Halton
+    // jitter + zero motion, so two histories/jitter streams alternated
+    // real/gen at 120Hz (VT-SR real vs Spatial gen mismatched the same
+    // way; gen Temporal also cost GPU 14.11ms / Draw 79.9). There is
+    // deliberately NO gen Temporal scaler and no auto-degrade tier:
+    // a gen phase is a deterministic Spatial upscale to
+    // output size (motion-correct base, no history, no jitter,
+    // cached per slot/pair, post reads it 1:1 like real) plus
+    // reduced-strength high-frequency detail transferred from
+    // the already-upscaled real pair. The intermediate build
+    // that skipped the Spatial base (bilinear native + full HF
+    // detail) still flickered in every mode incl. Detail0 --
+    // that mismatch is the 2026-12-28 root evidence for
+    // restoring the Spatial base under the detail.
+    var lastGenScalerLabel = "-" // Stats: scaler actually applied to gen frames
+    var genDetailCount = 0 // root detail transfers applied (Stats)
+    var genDetailFallbackCount = 0 // root detail wanted but Spatial-only used
+    // Cache tier for genUpscaledTextures: scaler mode + detail
+    // version. Bump v1 when the detail kernel/params change so
+    // cached phases never mix detail versions or scaler modes.
+    var genTierKey: String {
+        switch effectiveScalerMode {
+        case .vtsr:
+            return "genDetailV11fusedBicubic-vtsr-\(vtSRDetailMode.label)-\(vtStabLabel)-\(bicubicSmoothingLabel)"
+        case .temporal: return "genDetailV11fusedBicubic-temporal-\(vtStabLabel)"
+        case .spatial: return "genDetailV11fusedBicubic-spatial-\(vtStabLabel)"
+        }
+    }
     var vtUpscaledTexture: MTLTexture?
     // VT-SR scaler (VTLowLatencySuperResolutionScaler, Neural Engine):
     // real frames are upscaled a pair ahead on a background queue and
@@ -3020,6 +4050,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     var vtSRAttemptCache: [String: String] = [:] // src->out: winning canvas
     var vtSRProcessor: Any? = nil // VTFrameProcessor (macOS 26)
     var vtSRSessionKey = "" // in dims|factor|format
+    var vtSRSessionRetire = false // seek/open/cut/gap: end session before next use, vtSRLock
+    // VT-SR session ordered gate (vtSRLock): last frame actually fed
+    // to the NE session. Serial queue order alone was not enough --
+    // stale drops and the computing cap created gaps the session
+    // then crossed, and scene cuts never reset it at all.
+    var vtSRSessionLastFedPTS: Double = -1e18
+    var vtSRSessionLastFedGeneration = -1
+    var vtSROrderedCount = 0 // contiguous frames fed (Stats)
+    var vtSRResetFeedCount = 0 // first frames fed after a reset (Stats)
+    var vtSRCutResetCount = 0 // session resets on scene cut (Stats)
+    var vtSRGapResetCount = 0 // session resets on PTS gap (Stats)
+    var vtSRStaleSkipCount = 0 // past frames dropped unfed (Stats)
+    var vtSRWarmupCount = 0 // warmup feeds after reset (Stats)
+    var vtSRQuarantinedID: ObjectIdentifier? = nil // vtSRLock: timed-out process still running; never reuse that processor
     var vtSRMsAvg: Double = 0 // EMA, guarded by vtSRLock
     var vtSRLabel = "" // e.g. "2.0x 1920x1080->3840x2160 420v" (main, stats)
     var vtSRFallbackReason = "" // last rejection (main, stats/button)
@@ -3032,7 +4076,431 @@ final class Renderer: NSObject, MTKViewDelegate {
     var rifeModelChecked = false
     var genChromaTexture: MTLTexture?
     var genConvertedTexture: MTLTexture? // NV12 generated -> BGRA intermediate
-    var genUpscaledTextures: [MTLTexture?] = [nil, nil, nil]
+    var genConvertedTextureB: MTLTexture? // second blend endpoint conversion
+    var genBlendTexture: MTLTexture? // exact-alpha blend of VT quarter phases
+    var genHDRTextureA: MTLTexture? // HDR blend endpoint A tone-mapped
+    var genHDRTextureB: MTLTexture? // HDR blend endpoint B tone-mapped
+    var genBlendCount = 0 // exact-alpha VT blends built (Stats)
+    var genPhaseTextures: [MTLTexture?] = [nil, nil, nil] // converted VT .25/.5/.75 BGRA, per pair
+    var genPhaseCacheKey = ""
+    var genPhaseConvertCount = 0 // VT phase NV12->BGRA conversions (Stats)
+    // VT conversion match (2026-12-28, static dither still
+    // flickering): gen phases are 8-bit NV12 (VT output limit)
+    // converted with the same planar kernel/matrix as real, but
+    // real bases came straight from 10-bit P010 -- different
+    // quantization steps/band positions and dither, alternating
+    // real/gen at 120Hz. Gen cannot be raised to 10-bit, so in
+    // Smooth VT the real base is quantized through the IDENTICAL
+    // 8-bit NV12 + static-seed dither path VT input takes, then
+    // converted with the identical limited-range planar kernel
+    // gen uses. Real, blend endpoints and gen then share one
+    // conversion chain; remaining difference is NE motion
+    // itself. Default ON; right-click Stats cycles the VT
+    // flicker A/B incl. Raw10 (session-only, see vtStabLabel).
+    // SDR root planar 10-bit only:
+    // 8-bit NV12 sources already match, HDR keeps raw P010.
+    var vtMatchEnabled = true
+    var vtMatchPipeline: MTLComputePipelineState?
+    var vtMatchCurTexture: MTLTexture?
+    var vtMatchNextTexture: MTLTexture?
+    var vtMatchCurPTS: Double = -1
+    var vtMatchNextPTS: Double = -1
+    var vtMatchYScratch: MTLTexture? // quantized NV12 Y (shared, serial cmd)
+    var vtMatchUVScratch: MTLTexture? // quantized NV12 UV
+    var vtMatchQuantizeCount = 0 // real frames quantized (Stats, ~source fps)
+    var vtMatchHitCount = 0 // base cache hits (Stats)
+    var vtMatchFallbackCount = 0 // pipeline unavailable -> raw base (Stats)
+    // VT gen temporal stabilisation (2026-12-28: scaler/blur/post/
+    // detail/dither/VT-match conversion precision all exonerated by
+    // eye -- Smooth Off and Blend clean, flicker is the Neural
+    // Engine generated frame itself shimmering slot to slot).
+    // One native-res kernel before chroma/upscale/detail:
+    //   blendBase = exact-alpha real-pair blend (Blend is clean)
+    //   m1 = mix(vtGen, blendBase, strength*(1-trust))
+    //        trust = smoothstep(.10,.35, lumaDiff) where lumaDiff
+    //        = max(|luma diff|, .35*max channel diff) -- the old
+    //        max-channel gate (.06/.22) switched stabilisation OFF
+    //        exactly on high-diff saturated edges where NE shimmer
+    //        is worst (2026-12-28 audit); luma-dominant + widened
+    //        thresholds keep those pixels stabilised while real
+    //        motion (large luma diff) still trusts VT:
+    //        small diff (NE shimmer) -> pull to the stable Blend
+    //        base; large diff (real motion/occlusion, Blend would
+    //        ghost) -> trust VT untouched.
+    //   out = mix(m1, prevStabilisedSlot, keep)
+    //        keep = strength*.7*(1-smoothstep(.07,.28,lumaDiffHist)),
+    //        EMA across slots AND pairs, diff-gated so moving
+    //        edges never ghost; history resets on scene cut, seek,
+    //        open, size, scaler/post/match/strength mode change,
+    //        and any PTS discontinuity. Ping-pong native textures,
+    //        built once per cached gen slot: no extra 4K pass, VT
+    //        hit path unchanged. SDR root path only (HDR tone-
+    //        mapped endpoints / downscaled-4K gen dims mismatch =
+    //        counted fallback, plain VT gen). Default Stab50;
+    //        right-click Stats cycles Match+Stab50+Pool1
+    //        (default) -> Raw10+Stab50+Pool1 -> Match+Stab0+Pool1
+    //        -> Match+Stab75+Pool1 -> Match+Stab50+Pool2
+    //        (concurrent A/B, may flicker; see vtPoolSerial),
+    //        session-only like the Raw10 test.
+    var vtStabStrength: Float = 0.5
+    var vtStabLabel: String {
+        "\(vtMatchEnabled ? "Match" : "Raw10")+Stab\(Int((vtStabStrength * 100).rounded()))"
+            + (vtPoolSerial ? "+Pool1" : "+Pool2")
+    }
+    var vtStabPipeline: MTLComputePipelineState?
+    var vtBlendStabPipeline: MTLComputePipelineState? // fused phase blend + stabilise, one pass
+    var vtStabTextures: [MTLTexture?] = [nil, nil] // ping-pong native out/history
+    var vtStabHistoryIndex = 0
+    var vtStabHistoryValid = false
+    var vtStabKey = "" // seekGen|dims|scaler|chromaAmt|label
+    var vtStabLastCurPTS: Double = -1
+    var vtStabLastNextPTS: Double = -1
+    var vtStabLastAlpha: Float = -1
+    var vtStabAppliedCount = 0 // gen slots stabilised (Stats)
+    var vtStabEMACount = 0 // of those, EMA history blended (Stats)
+    var vtStabResetCount = 0 // history discards (Stats)
+    var vtStabFallbackCount = 0 // wanted but unavailable (Stats)
+    var vtBlendStabFusedCount = 0 // slots built fused blend+stab (one native pass removed each, Stats)
+    var vtBlendStabFallbackCount = 0 // fused wanted, two-pass used instead (Stats)
+    func resetVTStabHistory() {
+        if vtStabHistoryValid { vtStabResetCount += 1 }
+        vtStabHistoryValid = false
+        vtStabLastCurPTS = -1; vtStabLastNextPTS = -1
+        vtStabLastAlpha = -1
+    }
+    // End one VTFrameProcessor session (fresh NE temporal state on
+    // next startSession). Callers guarantee no process() is running
+    // on it: idle pool entries, pool release after process finished,
+    // or the serial VT-SR queue between jobs.
+    func endVTSession(_ proc: Any?) {
+        guard let proc else { return }
+        if #available(macOS 26.0, *),
+           let processor = proc as? VTFrameProcessor {
+            processor.endSession()
+        }
+    }
+    // Seek/open/track switch: retire every VT interpolation session.
+    // Idle sessions end now; a busy session (stale pair still in
+    // process()) is tagged with its old genEpoch and ended by
+    // releasePool when it finishes -- it is never reused, and it
+    // does not block creating the fresh session (its buffers are
+    // discarded by the epoch check, and the warmup gate holds gen
+    // presentation until the fresh session has settled anyway).
+    // genLock must NOT be held (endSession may wait on the NE).
+    func retireVTSessionsForSeek() {
+        genLock.lock()
+        let epoch = genEpoch
+        var idle: [Any] = []
+        vtPool.removeAll { entry in
+            if entry.epoch != epoch, !entry.busy {
+                idle.append(entry.proc); return true
+            }
+            return false
+        }
+        let legacy = vtProcessor; vtProcessor = nil
+        vtInputCacheKey = ""; vtInputCacheBuffer = nil
+        genLock.unlock()
+        for proc in idle { endVTSession(proc) }
+        if legacy != nil { endVTSession(legacy) }
+        vtSessionResetCount += idle.count + (legacy != nil ? 1 : 0)
+    }
+    // Seek warmup gate (see state comment): true when gen frames
+    // for this pair may present. During warmup the caller presents
+    // Blend/real; VT still computes every pair in PTS order
+    // (maybeComputeGenerated lookahead), so the session settles on
+    // exactly the pairs being held. countBlend=false for prebuild
+    // checks (not a presented draw).
+    func seekWarmupAllowsGen(_ c: VideoFrame, _ n: VideoFrame,
+                             countBlend: Bool = true) -> Bool {
+        // Global: every interpolated presentation (VT gen, RIFE
+        // gen, Flow warp) is held to Blend/real during warmup, in
+        // every scaler mode and on SDR root + HDR/old paths alike.
+        // Blend itself and Smooth Off present real/Blend already;
+        // their temporal state is reseeded by the same transition
+        // reset, so no gate is needed there.
+        guard seekWarmupActive,
+              smoothMode == .vt || smoothMode == .rife
+                || smoothMode == .flow else { return true }
+        if seekWarmupAnchorPTS == nil
+            || seekWarmupGeneration != c.generation {
+            seekWarmupAnchorPTS = c.pts
+            seekWarmupGeneration = c.generation
+        }
+        let interval = n.pts - c.pts
+        guard interval > 0.001, let anchor = seekWarmupAnchorPTS
+        else { return true }
+        let pairIndex = Int(((c.pts - anchor) / interval).rounded())
+        if pairIndex >= Self.seekWarmupPairsNeeded {
+            seekWarmupActive = false // settled: gen presents from here
+            return true
+        }
+        if countBlend { seekWarmupBlendCount += 1 }
+        return false
+    }
+    func seekWarmupStatsLine() -> String {
+        genLock.lock(); let done = seekWarmupCompletedPairs
+        genLock.unlock()
+        let state = seekWarmupActive
+            ? "warming up (Blend/real held, gen not presented yet)"
+            : "done (gen presenting)"
+        return "Seek warmup: \(state) -- fresh VT/VT-SR sessions + "
+            + "EMA/history reseeded + scaler Spatial hold on seek/"
+            + "open/track, Blend for "
+            + "first \(Self.seekWarmupPairsNeeded) ordered pairs "
+            + "(completed \(done), held draws \(seekWarmupBlendCount), "
+            + "VT sessions ended \(vtSessionResetCount), "
+            + "VT-SR sessions ended \(vtSRSessionResetCount))"
+    }
+    // Ordered-NE evidence for Stats/Log: ordered feeds should track
+    // real frames/pairs; cut/gap resets should track scene cuts and
+    // stale-skips; order-blocked should stay ~0 (it counts encodes
+    // the gate had to contain, e.g. upcoming precompute racing the
+    // detail EMA). Log snapshots include statsText, so both show it.
+    func orderedNEStatsLine() -> String {
+        vtSRLock.lock()
+        let srOrdered = vtSROrderedCount, srReset = vtSRResetFeedCount
+        let srCut = vtSRCutResetCount, srGap = vtSRGapResetCount
+        let srStale = vtSRStaleSkipCount, srWarm = vtSRWarmupCount
+        vtSRLock.unlock()
+        genLock.lock()
+        let vtOrdered = vtOrderedCount, vtGap = vtGapResetCount
+        let vtCut = vtCutResetCount, vtCutSkip = vtCutSkipCount
+        let vtWarm = vtWarmupCount, vtStale = genStaleSkipCount
+        let rifeOrdered = rifeOrderedCount
+        let rifeCutSkip = rifeCutSkipCount
+        genLock.unlock()
+        return "NE ordered: VT-SR ordered \(srOrdered) reset-feed \(srReset) "
+            + "(cut \(srCut) gap \(srGap) stale-skip \(srStale) warmup \(srWarm)), "
+            + "detail EMA ordered \(vtSRDetailEMAOrderedCount) "
+            + "reset \(vtSRDetailEMAResetCount) (cut \(vtSRDetailEMACutCount) "
+            + "gap \(vtSRDetailEMAGapCount) order-blocked \(vtSRDetailEMAOrderCount)), "
+            + "VT ordered \(vtOrdered) (cut-reset \(vtCut) gap-reset \(vtGap) "
+            + "cut-skip \(vtCutSkip) stale-skip \(vtStale) warmup \(vtWarm)), "
+            + "RIFE ordered \(rifeOrdered) cut-skip \(rifeCutSkip), "
+            + "Temporal reset cut \(temporalCutResetCount) "
+            + "gap \(temporalGapResetCount) order \(temporalOrderCount), "
+            + "gen-detail order-reset \(genDetailOrderResetCount), "
+            + "cuts detected \(cutDetectedCount) -- stateful sessions fed "
+            + "PTS-contiguous or reset, never across gap/cut/backwards"
+    }
+    // Arm the scaler warmup hold (see state comment). Jitter phase
+    // and ordered-feed tracking restart with it, so the first
+    // presented Temporal frame after the hold always comes from
+    // the same deterministic Halton sequence start.
+    func armScalerWarmup() {
+        scalerWarmupActive = true
+        scalerWarmupGeneration = -1
+        scalerWarmupFedCount = 0
+        scalerWarmupLastFedPTS = -1e18
+        scalerEncodeIndex = 0
+        needsTemporalReset = true
+        temporalLastEncodedPTS = -1e18
+        temporalLastEncodedGeneration = -1
+    }
+    // True while this real frame's presented upscale must be the
+    // deterministic Spatial hold. Peek only: call
+    // noteScalerWarmupFeed once the frame actually encodes into
+    // scaler history (a VT-SR miss that falls back to Temporal
+    // must count once, on the encode that happens). Cache hits
+    // already hold the Spatial-overwritten slot.
+    func scalerWarmupHolding(_ frame: VideoFrame) -> Bool {
+        guard scalerWarmupActive else { return false }
+        if scalerWarmupGeneration != -1,
+           frame.generation != scalerWarmupGeneration {
+            // Generation changed without a central reset (should
+            // not happen: seek/open/track all reset): restart the
+            // hold rather than present settling history.
+            armScalerWarmup()
+        }
+        return scalerWarmupFedCount
+            < Self.scalerWarmupFramesNeeded
+    }
+    func noteScalerWarmupFeed(_ frame: VideoFrame) {
+        guard scalerWarmupActive else { return }
+        if scalerWarmupGeneration == -1 {
+            scalerWarmupGeneration = frame.generation
+        }
+        // Distinct PTS only: old-path redraws / re-encodes of the
+        // same frame do not inflate the feed count.
+        guard frame.generation == scalerWarmupGeneration,
+              frame.pts > scalerWarmupLastFedPTS + 0.001 else { return }
+        scalerWarmupLastFedPTS = frame.pts
+        scalerWarmupFedCount += 1
+        if scalerWarmupFedCount > Self.scalerWarmupFramesNeeded {
+            scalerWarmupActive = false // settled: present scaler
+        }
+    }
+    // Present the deterministic Spatial hold over a slot whose
+    // Temporal/VT-SR history feed just encoded into it. Returns
+    // true when the slot now holds Spatial. Spatial unavailable
+    // is a counted fallback (settling output presents, labelled
+    // in Stats), never silent.
+    func applyScalerWarmupHold(cmd: MTLCommandBuffer,
+                               input: MTLTexture,
+                               slot: MTLTexture) -> Bool {
+        guard let scaler,
+              input.width == scalerInW, input.height == scalerInH,
+              slot.width == scalerOutW, slot.height == scalerOutH,
+              slot.pixelFormat == input.pixelFormat else {
+            scalerWarmupFallbackCount += 1
+            return false
+        }
+        scaler.colorTexture = input
+        scaler.outputTexture = slot
+        scaler.encode(commandBuffer: cmd)
+        spatialRealEncodeCount += 1
+        scalerWarmupHeldCount += 1
+        return true
+    }
+    // One home for scaler-history invalidation on every
+    // transition: seek/open/track, scaler switch, Smooth switch,
+    // template apply (all via resetTemporalStateForTransition /
+    // invalidateFrameStateForSeek), EDR surface change, drawable/
+    // source size change. Every scaler object is destroyed (not
+    // just reset-flagged: MetalFX history lives in the object),
+    // every history/cache texture is dropped, jitter phase
+    // restarts, and the Spatial presentation hold arms. Spatial
+    // scalers are stateless, but their caches/slots are dropped
+    // the same way so no pre-transition slot can present.
+    func clearUpcomingCaches() {
+        upcomingDetailTexture = nil; upcomingDetailPTS = -1
+        upcomingBaseTexture = nil; upcomingBasePTS = -1
+        upcomingBaseMatched = false
+        upcomingChromaTexture = nil; upcomingChromaPTS = -1
+        upcomingChromaAmt = -1
+        upcomingUpscaledTexture = nil; upcomingUpscaledPTS = -1
+        upcomingUpscaledKey = ""; upcomingUpscaledStabilized = false
+        upcomingGeneration = -1; upcomingIdentity = ""
+    }
+    func upcomingIdentityNow() -> String {
+        "\(effectiveScalerMode)|\(smoothMode)|\(postProfile.rawValue)|\(vtMatchEnabled)|\(vtSRDetailMode.label)|\(bicubicSmoothingLabel)|\(scalerOutW)x\(scalerOutH)"
+    }
+    func upcomingValid(_ frame: VideoFrame) -> Bool {
+        upcomingGeneration == frame.generation
+            && upcomingIdentity == upcomingIdentityNow()
+    }
+    func resetScalerHistoriesForTransition() {
+        scaler = nil; temporalScaler = nil; midTexture = nil
+        depthTexture = nil; motionTexture = nil
+        chromaTexture = nil; interpTexture = nil; warpTexture = nil
+        metalFXTemporalScaler = nil; metalFXInterpolator = nil
+        metalFXKey = ""; metalFXEncodedPair = nil
+        vtSpatialScaler = nil; vtSpatialKey = ""
+        genBaseSpatialScaler = nil; genBaseSpatialKey = ""
+        upscaledCurTexture = nil; upscaledNextTexture = nil
+        upscaledCurPTS = -1; upscaledNextPTS = -1
+        upscaledCacheKey = ""
+        upscaledCurStabilized = false; upscaledNextStabilized = false
+        clearUpcomingCaches()
+        realDetailCurTexture = nil; realDetailNextTexture = nil
+        realDetailCurPTS = -1; realDetailNextPTS = -1
+        realDetailKey = ""
+        vtSRRawTexture = nil
+        bicubicHalfTexture = nil
+        bicubicOutTexture = nil
+        vtSRDetailDTexture = nil; vtSRDetailSTexture = nil
+        vtSRDetailPrevTexture = nil
+        vtSRDetailValid = false
+        vtSRDetailLastPTS = -1; vtSRDetailGeneration = -1
+        genDetailWarpTexture = nil; genDetailPrevTexture = nil
+        genDetailSmoothValid = false; genDetailSmoothKey = ""
+        genDetailLastCurPTS = -1e18; genDetailLastNextPTS = -1e18
+        genDetailLastAlpha = -1
+        vtStabTextures = [nil, nil]
+        resetVTStabHistory()
+        chromaCurTexture = nil; chromaNextTexture = nil
+        chromaCurPTS = -1; chromaNextPTS = -1
+        vtMatchCurTexture = nil; vtMatchNextTexture = nil
+        vtMatchCurPTS = -1; vtMatchNextPTS = -1
+        vtMatchYScratch = nil; vtMatchUVScratch = nil
+        genUpscaledTextures = [nil, nil, nil, nil]; genUpscaledKey = ""
+        genSlotBaseTextures = [nil, nil, nil, nil]
+        genSlotDetailTextures = [nil, nil, nil, nil]
+        genPhaseTextures = [nil, nil, nil]; genPhaseCacheKey = ""
+        genPhaseChromaTextures = [nil, nil, nil]
+        genPhaseChromaKey = ""
+        accumTextures = [nil, nil]
+        accumValid = false; accumLastPTS = -1; accumKey = ""
+        scalerWarmupResetCount += 1
+        armScalerWarmup()
+    }
+    func scalerWarmupStatsLine() -> String {
+        let state = scalerBypass
+            ? "done (native bypass, no scaler history)"
+            : scalerWarmupActive
+            ? "warming up (Spatial presented, history feeding)"
+            : "done (scaler presenting)"
+        return "Scaler warmup: \(state) -- Temporal/VT-SR/Spatial "
+            + "histories reset + jitter restarted on seek/open/"
+            + "track/scaler switch, Spatial hold for first "
+            + "\(Self.scalerWarmupFramesNeeded) real frames "
+            + "(fed \(scalerWarmupFedCount), held presented "
+            + "\(scalerWarmupHeldCount), resets "
+            + "\(scalerWarmupResetCount), hold fallback "
+            + "\(scalerWarmupFallbackCount), upcoming order-blocked "
+            + "\(upcomingOrderBlockedCount))"
+    }
+    // One home for temporal-state reset on every transition that
+    // can carry stale state across a discontinuity: seek/open/
+    // track (invalidateFrameStateForSeek, which also drops frame
+    // textures), Smooth switch into VT/RIFE/Flow, scaler switch,
+    // template apply. Cause first, root fix, global application:
+    // fresh VT + VT-SR sessions, every EMA/history reseeded from
+    // the first frame after the transition, gen/flow/slot/upcoming
+    // caches dropped, and (warmup=true) interpolated presentation
+    // held to Blend/real for the first ordered pairs. Test A/B
+    // switches (VT-SR detail, VT match/stab/pool) deliberately do
+    // NOT warmup: they exist to compare the first seconds, and a
+    // Blend hold would mask exactly what they test; they keep
+    // their own targeted resets.
+    func resetTemporalStateForTransition(warmup: Bool) {
+        genLock.lock(); genCache.removeAll(); genEpoch += 1
+        genLock.unlock()
+        retireVTSessionsForSeek()
+        clearVTSRCache(resetCounters: false)
+        flowLock.lock(); flowCache.removeAll(); flowLock.unlock()
+        flowReadyPair = nil; flowTexture = nil; pairCut = false
+        // All scaler histories + caches + jitter + Spatial hold,
+        // every scaler mode (see resetScalerHistoriesForTransition).
+        // The scaler hold arms on EVERY transition, Blend/Off
+        // included; only the gen-presentation hold below is
+        // conditional on an interpolated Smooth mode.
+        resetScalerHistoriesForTransition()
+        genLock.lock()
+        vtSessionLastPairPTS = -1e18; vtSessionLastGeneration = -1
+        vtSessionRetirePending = false
+        genLock.unlock()
+        vtSRLock.lock()
+        vtSRSessionLastFedPTS = -1e18
+        vtSRSessionLastFedGeneration = -1
+        vtSRLock.unlock()
+        expansionPeakEMA = 0; expansionPeakTarget = 0
+        expansionPeakFrozenPTS = -1
+        lastDOVIPTS = -1
+        lastAlphaPair = nil; lastAlpha = -1
+        if warmup {
+            seekWarmupActive = true
+            seekWarmupAnchorPTS = nil; seekWarmupGeneration = -1
+            genLock.lock()
+            seekWarmupCompletedPairs = 0
+            seekWarmupLastCompletedPTS = -1e18
+            genLock.unlock()
+        }
+    }
+    var genPhaseCacheHitCount = 0 // endpoint reuses avoiding reconversion (Stats)
+    var genChromaFused = false // last generatedSDRTexture fused blend+chroma (draw thread)
+    var genUpscaledTextures: [MTLTexture?] = [nil, nil, nil, nil]
+    // Detail-fused gen slots: cached OUTPUT-sized Spatial base +
+    // half-res detail per phase/pair, presented by genDetailPost
+    // sampling both in the post tile (base 1:1, exactly like a
+    // real scaler-output frame; detail bilinear on top). The
+    // native-res bilinear base it replaces mismatched the real
+    // scaler output in every mode (2026-12-28 root evidence:
+    // real = Temporal/VT-SR/Spatial MetalFX output, gen =
+    // bilinear native + HF detail; HF detail cannot fix the
+    // mid-frequency edge profile, so Detail0 still flickered).
+    var genSlotBaseTextures: [MTLTexture?] = [nil, nil, nil, nil]
+    var genSlotDetailTextures: [MTLTexture?] = [nil, nil, nil, nil]
     var genUpscaledKey = ""
     weak var metalView: MTKView?
     var lastEnergyFPS = 120
@@ -3062,7 +4530,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         hdrTemplate = globalState?.hdrTemplate ?? .hdrDefault
         customTemplate = globalState?.customTemplate
         graphEnabled = globalState?.graphEnabled ?? false
-        governorEnabled = globalState?.governorEnabled ?? true
+        bicubicSmoothingEnabled = globalState?.bicubicSmoothing ?? false
         audioOutputDeviceUID = globalState?.audioOutputDeviceUID
         var cache: CVMetalTextureCache?
         if CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess {
@@ -3076,18 +4544,227 @@ final class Renderer: NSObject, MTKViewDelegate {
         makeInterpPipeline()
         makeFusedInterpChromaPipeline()
         makeOutputInterpPipeline()
+        makeGenDetailPipeline()
         makeWarpPostPipeline()
         makeHDRPipeline()
         makeSDRPlanarPipeline()
+        makePlanarChromaPipeline()
+        makeVTMatchPipeline()
+        makeVTStabPipeline()
         makeFinalEffectsPipeline()
     }
     func gpuPassesLine() -> String {
-        gpuStatsLock.lock(); let stages = gpuStageMsAvg; gpuStatsLock.unlock()
-        func v(_ k: String) -> Double { stages[k] ?? 0 }
-        return String(format: "GPU passes:  scaler %.2f  warp %.2f\n             post %.2f  blur %.2f  prep %.2f ms",
-                      v("scaler"), v("warp"), v("post"), v("blur"), v("prep"))
+        gpuStatsLock.lock()
+        let stages = gpuStageMsAvg, peaks = gpuStageMsPeak
+        let busy = gpuMsAvg, wait = gpuWaitMsAvg, idle = gpuIdleMsAvg
+        let busyPeak = gpuMsPeak, presentPeak = gpuPresentMsPeak
+        gpuStatsLock.unlock()
+        // Mean per draw (recent peak): peak >> mean on scaler =
+        // once-per-pair encode spike amortised; peak ~= mean =
+        // that pass runs full cost every draw. Only measured
+        // units are listed: graph shared chunks (per-node
+        // sampling unavailable) replace the scaler/warp/post
+        // split, and unmeasured/fused passes are omitted
+        // instead of reading as 0.00 ms passes.
+        func part(_ k: String, _ label: String) -> String? {
+            guard let avg = stages[k], avg > 0 else { return nil }
+            return String(format: "%@ %.2f (peak %.2f)",
+                          label, avg, peaks[k] ?? avg)
+        }
+        let chunkKeys = stages.keys.filter {
+            $0.hasPrefix("shared:") && !$0.hasSuffix(":remainder")
+        }.sorted()
+        var parts: [String] = []
+        var header = "GPU passes:"
+        if !chunkKeys.isEmpty {
+            header = "GPU passes (graph shared chunks, per-node"
+                + " sampling unavailable):"
+            parts = chunkKeys.compactMap {
+                part($0, String($0.dropFirst("shared:".count)))
+            }
+            if let prep = part("prep", "prep") { parts.append(prep) }
+        } else {
+            parts = ["scaler", "warp", "post", "blur", "prep"]
+                .compactMap { part($0, $0) }
+        }
+        let passes = parts.isEmpty
+            ? "\(header) - (no stage timing yet)"
+            : "\(header)  " + parts.joined(separator: "  ") + " ms"
+        return passes + String(format: "\nGPU busy %.2f avg, %.2f peak (present peak %.2f) ms/draw, queue wait %.2f ms, idle-in-frame %.2f ms (wait/idle are not GPU work)",
+                      busy, busyPeak, presentPeak, wait, idle)
     }
-    func statsText() -> String {
+    // Log AI DETAIL before/after: fixed 2026-12-28 heavy
+    // Temporal baseline beside the same counters now, so a Log
+    // snapshot shows whether warp/gen peak actually fell.
+    // Baseline: GPU 11.1 avg peak 22.0, scaler 2.38 peak 10.58,
+    // warp 5.19 peak 11.47, warp+post 3.14 peak 7.88,
+    // Draw 97.9, p99 16.69 (Temporal+VT+BlurHigh+Anime+EDR).
+    // Current node ms come from the graph warp node when graph
+    // timing exists, else stage timing (post = warp+post in
+    // graph mode, plain post otherwise). Gen slot build ms is
+    // the spread prebuild buffer (present-draw builds are
+    // inside warp, not separately measurable without splitting
+    // the present buffer and changing the scheduling measured).
+    func baselineCompareLines() -> [String] {
+        let graph = frameGraph.timingSnapshot()
+        gpuStatsLock.lock()
+        let stages = gpuStageMsAvg, stagePeaks = gpuStageMsPeak
+        let gpu = gpuMsAvg, gpuPeak = gpuMsPeak
+        let slotAvg = genSlotPrebuildMsAvg
+        let slotPeak = genSlotPrebuildMsPeak
+        let upcomingAvg = upcomingTemporalMsAvg
+        let upcomingPeak = upcomingTemporalMsPeak
+        let peakRecords = peakPassRecords
+        let intervals = presentedIntervals
+        gpuStatsLock.unlock()
+        func peakLine(_ key: String) -> String {
+            guard let r = peakRecords[key], r.ms > 0 else {
+                return "\(key) -"
+            }
+            return String(format: "%.2f ms [\(r.label)]", r.ms)
+        }
+        func node(_ name: String, _ stage: String)
+            -> (avg: Double, peak: Double) {
+            if let avg = graph.ema[name] {
+                return (avg, graph.peak[name] ?? 0)
+            }
+            return (stages[stage] ?? 0, stagePeaks[stage] ?? 0)
+        }
+        let scaler = node("scaler", "scaler")
+        let warp = node("warp", "warp")
+        let warpPost = graph.ema["warp+post"] != nil
+            ? node("warp+post", "post") : node("post", "post")
+        // Graph shared chunks (no per-node sampling): report
+        // the two chunk totals, never scaler/warp/warp+post
+        // 0.00 for passes that were not separately measured.
+        let chunkKeys = graph.ema.keys.filter {
+            $0.hasPrefix("shared:") && !$0.hasSuffix(":remainder")
+        }.sorted()
+        let p99: Double
+        if intervals.count >= 30 {
+            let sorted = intervals.sorted()
+            p99 = sorted[min(sorted.count - 1,
+                             Int(Double(sorted.count) * 0.99))]
+        } else { p99 = 0 }
+        let currentLine: String
+        if !chunkKeys.isEmpty, graph.ema["scaler"] == nil {
+            let chunks = chunkKeys.map { key in
+                String(format: "%@ %.2f peak %.2f",
+                       String(key.dropFirst("shared:".count)),
+                       graph.ema[key] ?? 0, graph.peak[key] ?? 0)
+            }.joined(separator: ", ")
+            currentLine = String(format: "Current same counters: GPU %.2f avg peak %.2f, graph shared chunks (per-node sampling unavailable) %@, Draw %.1f p99 %.2f -- scaler+warp chunk peak falling toward its avg = slot build no longer stacking on present",
+                   gpu, gpuPeak, chunks, drawFPS, p99)
+        } else {
+            currentLine = String(format: "Current same counters: GPU %.2f avg peak %.2f, scaler %.2f peak %.2f, warp %.2f peak %.2f, warp+post %.2f peak %.2f, Draw %.1f p99 %.2f -- warp peak falling toward warp avg = slot build no longer stacking on present",
+                   gpu, gpuPeak, scaler.avg, scaler.peak,
+                   warp.avg, warp.peak, warpPost.avg, warpPost.peak,
+                   drawFPS, p99)
+        }
+        // Peak records for the distinct shared chunks, if any.
+        let chunkPeakKeys = peakRecords.keys
+            .filter { $0.hasPrefix("present-shared:") }.sorted()
+        let chunkPeaks = chunkPeakKeys.isEmpty
+            ? "shared -"
+            : chunkPeakKeys.map {
+                "\($0.dropFirst("present-".count)) \(peakLine($0))"
+              }.joined(separator: ", ")
+        return [
+            String(format: "Baseline 2026-12-28 heavy Temporal: GPU 11.10 avg peak 22.00, scaler 2.38 peak 10.58, warp 5.19 peak 11.47, warp+post 3.14 peak 7.88, Draw 97.9 p99 16.69"),
+            currentLine,
+            String(format: "Pass removals: fused blend+stab applied %d (fallback two-pass %d), detail pre-blend passes removed %d (detail blended in post %d draws), gen slot prebuild %.2f ms avg peak %.2f (spread buffer; present builds inside warp)",
+                   vtBlendStabFusedCount, vtBlendStabFallbackCount,
+                   detailPreblendRemovedCount,
+                   genDetailPostBlendCount, slotAvg, slotPeak),
+            // Peak pass breakdown: decaying recent peak per pass
+            // with the work that draw encoded (counter deltas at
+            // commit), present vs spread separate. Scaler peak
+            // labelled TemporalEncode = encode stacked on present;
+            // cache-hit = encode already spread/adopted. Warp
+            // peak labelled slotBuild = gen slot built on
+            // present; slotHit = prebuilt. Per-pass present
+            // peaks need Stats on (split buffers/graph nodes);
+            // Stats off records present-total/shared chunks only.
+            "Peak pass breakdown present: scaler \(peakLine("present-scaler")), warp \(peakLine("present-warp")), post \(peakLine("present-post")), blur \(peakLine("present-blur")), prep \(peakLine("present-prep")), \(chunkPeaks), total \(peakLine("present-total"))",
+            String(format: "Peak pass breakdown spread: slot build %@, upcoming Temporal encode %@ (avg %.2f peak %.2f), slot+upcoming combined %@ (removed, never combined), partial %@ -- spread work admitted mandatory %d (rescue %d stacking %d), upcoming early %d combined %d deferred-slot-priority %d oversize-early-skipped %d blocked-inflight %d, precomputed %d adopted %d",
+                   peakLine("spread-slot"),
+                   peakLine("spread-upcoming"),
+                   upcomingAvg, upcomingPeak,
+                   peakLine("spread-slot+upcoming"),
+                   peakLine("spread-partial"),
+                   spreadMandatoryAdmittedCount,
+                   spreadRescueAdmittedCount,
+                   spreadStackingAdmittedCount,
+                   spreadUpcomingEarlyCount,
+                   spreadUpcomingCombinedCount,
+                   spreadUpcomingDeferredCount,
+                   spreadUpcomingOversizeSkippedCount,
+                   spreadUpcomingBlockedInFlightCount,
+                   upcomingTemporalCount,
+                   upcomingTemporalHitCount),
+            "Temporal inputs: depth \(temporalDepthFormatLabel) (r16 small creations \(temporalDepthSmallCount), r32 fallback \(temporalDepthFallbackCount)), motion rg16Float zero, content = full input texture (no dynamic content shrink), chroma tile encodes \(chromaTileEncodeCount) (Temporal/Spatial Anime only, VT-SR amt0), detail extract once/real frame \(realDetailExtractCount)",
+        ]
+    }
+    // Human Stats (2026-12-28): few plain verdict lines only.
+    // Full counters live in the Log file under AI DETAIL --
+    // the panel is for Ryu, the log is for AI diagnosis.
+    func humanStatsText() -> String {
+        let file = currentURL?.lastPathComponent ?? "-"
+        let refresh = refreshInterval > 0 ? 1.0 / refreshInterval : 0
+        // Fresh missed-vsync evidence for the verdict (tiny drops
+        // were invisible when nothing refreshed the ring).
+        refreshMissedVsyncStats(
+            now: Date.timeIntervalSinceReferenceDate)
+        gpuStatsLock.lock(); let gpu = gpuMsAvg
+        let gpuPeak = gpuMsPeak; gpuStatsLock.unlock()
+        var lines: [String] = []
+        lines.append(file)
+        if let player {
+            func mmss(_ t: Double) -> String {
+                let v = max(0, Int(t.rounded()))
+                return String(format: "%d:%02d", v / 60, v % 60)
+            }
+            lines.append("\(player.isPaused ? "Paused" : "Playing")  \(mmss(player.clock())) / \(mmss(player.duration))")
+        } else {
+            lines.append("Image")
+        }
+        lines.append("Quality: \(scalerBypass ? "Bypass" : effectiveScalerMode.label) scaler | Smooth \(effectiveSmoothName) | \(postProfile.label) post | Blur \(effectiveMotionBlur.label) | EDR \(edrActive ? "on" : "off")\(scalerMode == .vtsr && bicubicSmoothingEnabled ? " | Bicubic smoothing on (real+gen softened, same)" : "")")
+        if !edrActive {
+            lines.append(edrEnabled
+                ? "Precision: 8-BIT OUTPUT -- EDR unavailable, check TV HDR mode"
+                : "Precision: 8-BIT OUTPUT -- turn EDR on for smoother gradients")
+        } else if smoothMode == .vt || smoothMode == .rife {
+            lines.append("Precision: MOSTLY FULL -- nothing to change")
+        } else {
+            lines.append("Precision: FULL -- nothing to change")
+        }
+        // Tiny drops count as dropping: Draw 119.8 of 119.9Hz
+        // with p99 16.69 read "OK" under the old fps-only test
+        // while frames visibly missed. Missed >0.5% is the same
+        // evidence line spread admission also uses.
+        let tinyDropping = player != nil && perfRingReady
+            && perfMissedFrac > 0.005
+        let dropping = tinyDropping
+            || (refresh > 0 && drawFPS < refresh - 2)
+        if player?.isPaused ?? false {
+            lines.append("Performance: paused")
+        } else if !dropping {
+            lines.append(String(format: "Performance: OK -- %.1f fps, holding %.0f Hz", drawFPS, refresh))
+        } else {
+            // Plain reason + the user's own lever: quality is
+            // never traded automatically, so say what choosing a
+            // lighter scaler/blur would do instead.
+            let interval = perfNominalMs > 0 ? perfNominalMs
+                : (refresh > 0 ? 1000.0 / refresh : 8.34)
+            lines.append(String(format: "Performance: DROPPING -- %.1f of %.0f fps, missing vsync %.1f%%; GPU work %.1f ms avg (%.1f peak) is over the %.1f ms frame interval, so fps cannot hold at these settings -- choose a lighter scaler (Spatial) or lower Blur yourself if you want fps back; nothing changes automatically",
+                                drawFPS, refresh,
+                                perfMissedFrac * 100,
+                                gpu, gpuPeak, interval))
+        }
+        lines.append("Detail for AI: press Log, share ~/Desktop/ryumetal-log.txt")
+        return lines.joined(separator: "\n")
+    }
+    func detailStatsText() -> String {
         // Readability layout (2026-12-27): grouped sections, one fact
         // per line; short related pairs share a line (Ryu 2026-12-27).
         // Aligned label column. Panel wraps, never clips.
@@ -3103,11 +4780,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         let scalerName: String
         if scalerBypass {
             scalerName = "Bypass (native)"
-        } else if governorEnabled && governorLevel >= 3
-                    && effectiveScalerMode == .spatial {
-            scalerName = "Spatial (governor)"
-        } else if adaptiveSpatialActive && effectiveScalerMode == .spatial {
-            scalerName = "Spatial (adaptive)"
         } else if scalerMode == .vtsr && staticFrame == nil {
             vtSRLock.lock()
             let srAvg = vtSRMsAvg
@@ -3136,8 +4808,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                      edrEnabled ? " (EDR unavailable)" : "", edrHeadroom)))
         if sdrExpansion != .off {
             outputRows.append(row("SDR->HDR", sdrExpansionActive
-                ? String(format: "%@ peak %.2fx", sdrExpansion.label,
-                         sdrExpansion.peak(headroom: edrHeadroom))
+                ? String(format: "%@ peak %.2fx applied (target %.2fx, EMA frozen/pair)",
+                         sdrExpansion.label,
+                         expansionPeakForStats.applied,
+                         expansionPeakForStats.target)
                 : "\(sdrExpansion.label) (inactive: \(curFrame?.isHDR == true ? "HDR source" : "EDR off"))"))
         }
         // Plain-words verdict, not format names: future Ryu should not
@@ -3151,26 +4825,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         } else {
             outputRows.append(row("Precision", "FULL — nothing to change (float to display, smooth gradients)"))
         }
-        // QUALITY tail rows (effects/template/governor/graph)
+        // QUALITY tail rows (effects/template/perf/graph)
         thumbLock.lock(); let thumbReady = thumbImages.count
         let thumbTotal = thumbSlotCount; thumbLock.unlock()
         var qualityTail: [String] = []
-        qualityTail.append(row("Blur", "\(effectiveMotionBlur.label)\(governorEnabled && governorLevel >= 1 && motionBlur != .off ? " (governor, pref \(motionBlur.label))" : "")  Thumbs \(thumbReady)/\(thumbTotal)"))
+        qualityTail.append(row("Blur", "\(effectiveMotionBlur.label)  Thumbs \(thumbReady)/\(thumbTotal)"))
         let templateText = "\(templateMode.label)\(appliedTemplateName.isEmpty ? "" : " -> \(appliedTemplateName)")\(templatePending ? " (pending)" : "")"
-        gpuStatsLock.lock(); let govGPU = gpuMsAvg; gpuStatsLock.unlock()
-        if governorEnabled {
-            qualityTail.append(row("Governor", String(
-                format: "On L%d/3%@  budget %.1f ms  GPU %.2f ms",
-                governorLevel,
-                governorLevel > 0 ? " (\(governorStageName(governorLevel)))" : "",
-                governorBudgetMs, govGPU)))
-            qualityTail[qualityTail.count - 1] += govMissedFrac > 0.02
-                ? String(format: " — missing vsync %.0f%%, will degrade to recover fps",
-                         govMissedFrac * 100)
-                : " — holding vsync, full quality kept"
-        } else {
-            qualityTail.append(row("Governor", "Off"))
-        }
+        refreshMissedVsyncStats(
+            now: Date.timeIntervalSinceReferenceDate)
+        gpuStatsLock.lock(); let perfGPU = gpuMsAvg
+        let perfPeak = gpuMsPeak; gpuStatsLock.unlock()
+        qualityTail.append(row("Perf", String(
+            format: "GPU %.2f avg, %.2f peak ms, budget %.1f ms%@ -- quality is your settings only, nothing degrades automatically; dropping means GPU work is over the frame interval, choose a lighter scaler/blur yourself for fps",
+            perfGPU, perfPeak, perfBudgetMs,
+            perfRingReady && perfMissedFrac > 0.005
+                ? String(format: ", missing vsync %.1f%%",
+                         perfMissedFrac * 100)
+                : ", holding vsync")))
         for gl in frameGraph.statsLine(enabled: graphEnabled).split(separator: "\n") {
             var s = String(gl)
             if s.hasPrefix("Graph ms: ") {
@@ -3219,8 +4890,51 @@ final class Renderer: NSObject, MTKViewDelegate {
                                             droppedFrames, lateFrames, st.queueDepth, st.queueCap, st.bufferSeconds)))
             sections.append(section("PLAYBACK", play))
             var quality: [String] = [
-                row("Scaler", "\(scalerName)\(rootPathActive ? " (cached)" : "")  \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)"),
+                row("Combo", comboText()),
+                row("Scaler", "\(scalerName)\(rootPathActive || smoothOffCacheActive ? " (cached per real frame)" : "")  \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)"),
+                row("Gen scaler", (smoothMode == .vt || smoothMode == .rife)
+                    ? lastGenScalerLabel
+                        + ((genDetailCount + genDetailFallbackCount) > 0
+                           ? "  [detail applied \(genDetailCount), fallback \(genDetailFallbackCount), gen base Spatial applied \(genBaseSpatialCount)\(genBaseSpatialFallbackCount > 0 ? ", bilinear fallback \(genBaseSpatialFallbackCount)" : "")\(genChromaPreBlendCount > 0 ? ", chroma pre-blend \(genChromaPreBlendCount)" : "")\(genChromaPreBlendFallbackCount > 0 ? ", chroma pre-blend fallback \(genChromaPreBlendFallbackCount)" : "")\(genDetailSmoothCount > 0 ? ", smoothed \(genDetailSmoothCount)" : "")\(realDetailExtractCount > 0 ? ", real-detail extract \(realDetailExtractCount)" : "")\(genDetailPostBlendCount > 0 ? ", post-blend \(genDetailPostBlendCount)" : "")\(genDetailFusedPostCount > 0 ? ", post-fused \(genDetailFusedPostCount)" : "")]"
+                           : "")
+                    : "n/a (no generated frames)"),
+                row("Gen phase", smoothMode == .vt
+                    ? "exact slot blend of VT .25/.5/.75 + real ends, VT input dither static-seed (blends \(genBlendCount), phase converts \(genPhaseConvertCount), cache hits \(genPhaseCacheHitCount))"
+                    : smoothMode == .rife
+                    ? "exact RIFE phases .2/.4/.6/.8"
+                    : "n/a"),
             ]
+            quality.append(cont(smoothMode == .vt
+                ? (vtMatchEnabled
+                   ? "VT conversion match ON: real 10-bit quantized through same 8-bit NV12+dither as VT gen (SDR root; quantized \(vtMatchQuantizeCount), cache hit \(vtMatchHitCount), fallback \(vtMatchFallbackCount))"
+                   : "VT conversion match OFF (Raw10 TEST: real straight from 10-bit P010, gen 8-bit NV12)")
+                : "VT conversion match \(vtMatchEnabled ? "ON" : "OFF Raw10 TEST") (applies in Smooth VT, SDR 10-bit; quantized \(vtMatchQuantizeCount), hit \(vtMatchHitCount), fallback \(vtMatchFallbackCount))"))
+            quality.append(cont("VT gen stabilise \(vtStabLabel): native diff-gated Blend-base + EMA before upscale, motion trusts VT (applied \(vtStabAppliedCount), EMA \(vtStabEMACount), reset \(vtStabResetCount), fallback \(vtStabFallbackCount), fused blend+stab \(vtBlendStabFusedCount) one-pass, fused fallback \(vtBlendStabFallbackCount) two-pass) -- right-click Stats cycles Match+Stab50+Pool1 (default)/Raw10+Stab50+Pool1/Match+Stab0+Pool1/Match+Stab75+Pool1/Match+Stab50+Pool2 (A/B)"))
+            quality.append(row("VT-SR detail",
+                "\(vtSRDetailMode.plain) -- click scaler for the menu (Temporal / Spatial / VT-SR sharpness Soft 15% default / Medium 25% / Strong 50% / Detail 0 / Raw, bicubic smoothing off/on; right-click cycles sharpness as a shortcut)"))
+            quality.append(cont("Bicubic smoothing \(bicubicSmoothingPlain) (real slots softened \(bicubicRealCount), gen bases softened \(bicubicGenCount), fallback \(bicubicFallbackCount), fused 2-pass dispatches \(bicubicPassCount) -- Off encodes zero passes, counters flat; gen base Spatial applied \(genBaseSpatialCount), bilinear fallback \(genBaseSpatialFallbackCount)); zero-loss fusions: planar+chroma fused \(planarChromaFusedCount) (VT phase \(planarChromaPhaseFusedCount), vtMatch quantize fused \(vtMatchFusedCount), NV12 reuse \(vtMatchNV12ReuseCount) miss \(vtMatchNV12ReuseMissCount), partial-cache/pipeline fallback \(planarChromaFallbackCount)), Detail0 post detail samples skipped \(postDetailSkipCount) draws, graph CB \(frameGraph.cbStatsLine())"))
+            if vtSRRealDetailCount + vtSRRealDetailFallbackCount
+                + vtSRDetail0Count + vtSRRawModeCount > 0 {
+                quality.append(cont("VT-SR real detail: stabilised \(vtSRRealDetailCount) (EMA \(vtSRRealDetailEMACount)), Detail0 \(vtSRDetail0Count), Raw-mode \(vtSRRawModeCount), raw fallback \(vtSRRealDetailFallbackCount)"))
+            }
+            quality.append(cont("Cache: upscale encode \(upscaledEncodeCount) hit \(upscaledCacheHitCount), chroma encode \(chromaEncodeCount) hit \(chromaCacheHitCount), gen slot build \(genSlotBuildCount) hit \(genSlotCacheHitCount)"))
+            quality.append(cont(String(format: "Cache rate: upscale encode %.0f/s hit %.0f/s, Temporal encode %.0f/s, gen slot build %.0f/s hit %.0f/s -- encode ~source fps = cached; ~draw fps = re-encoding every draw (gen build ~4x source fps at 24->120 is normal: each slot presented once)",
+                                       upscaleEncodePerSec, upscaleHitPerSec,
+                                       temporalEncodePerSec,
+                                       genSlotBuildPerSec, genSlotHitPerSec)))
+            quality.append(cont(seekWarmupStatsLine()))
+            quality.append(cont(scalerWarmupStatsLine()))
+            quality.append(cont(orderedNEStatsLine()))
+            gpuStatsLock.lock()
+            let prebuildMs = genSlotPrebuildMsAvg
+            let prebuildPeakMs = genSlotPrebuildMsPeak
+            let upcomingMs = upcomingTemporalMsAvg
+            let upcomingPeakMs = upcomingTemporalMsPeak
+            gpuStatsLock.unlock()
+            quality.append(cont(String(format: "Spread: gen slot prebuilt off-present %d (avg %.2f ms peak %.2f), upcoming upscale precomputed %d adopted %d (avg %.2f ms peak %.2f, early %d combined-with-slot %d (removed, never combined) deferred-slot-priority %d oversize-early-skipped %d blocked-inflight %d), detail blended in post (pre-blend passes removed %d, post-blend draws %d), raw convert skipped %d, admission admitted %d (peak-only rescue %d, stacking %d, mandatory-work %d) skipped %d (in-flight safeguard %d; predicted present %.2f + spread %.2f vs nominal %.2f ms, missing vsync %.1f%%; fit = present+spread fits + missing <=0.5%%, rescue = avg fits but present peak does not, stacking = peak >1.25x interval, mandatory = deadline next present only (slot build pending, or upcoming encode at pair last slot / Smooth Off next frame) admitted under load; early upcoming from 2 slots before pair end admitted only if predicted buffer fits interval, oversize waits for last slot; slot+upcoming never combined, slot priority upcoming defers; at most one spread buffer in flight) -- GPU busy still counts spread work", genSlotPrebuildCount, prebuildMs, prebuildPeakMs, upcomingTemporalCount, upcomingTemporalHitCount, upcomingMs, upcomingPeakMs, spreadUpcomingEarlyCount, spreadUpcomingCombinedCount, spreadUpcomingDeferredCount, spreadUpcomingOversizeSkippedCount, spreadUpcomingBlockedInFlightCount, detailPreblendRemovedCount, genDetailPostBlendCount, rawConvertSkippedCount, spreadAdmittedCount, spreadRescueAdmittedCount, spreadStackingAdmittedCount, spreadMandatoryAdmittedCount, spreadSkippedCount, spreadInFlightSkippedCount, spreadPresentPredMs, spreadPredMs, spreadNominalMs, perfMissedFrac * 100)))
+            for line in baselineCompareLines() {
+                quality.append(cont(line))
+            }
             if smoothMode == .flow {
                 flowLock.lock(); let avg = flowMsAvg; flowLock.unlock()
                 quality.append(row("Smooth", String(format: "Flow (flow avg %.1f ms)", avg)))
@@ -3239,14 +4953,18 @@ final class Renderer: NSObject, MTKViewDelegate {
                 genLock.lock()
                 let hits = genHitCount, misses = genMissCount
                 let cacheN = genCache.count, computingN = genComputingKeys.count
-                let poolN = vtPool.count
+                let poolN = vtPool.count, staleSkipN = genStaleSkipCount
                 genLock.unlock()
                 let total = hits + misses
                 let hitPct = total > 0 ? hits * 100 / total : 0
-                quality.append(row("Gen frames", "hit \(hitPct)% (\(hits)/\(misses))  cache \(cacheN)  computing \(computingN)  pool \(poolN)"))
+                quality.append(row("Gen frames", "hit \(hitPct)% (\(hits)/\(misses))  cache \(cacheN)  computing \(computingN)  pool \(poolN)  stale-skip \(staleSkipN) -- "
+                    + (vtPoolSerial
+                       ? "VT Pool1 serial (ordered, no flicker)"
+                       : "VT Pool2 concurrent (A/B, may flicker)")))
                 quality.append(cont(total == 0 ? "no generated draws yet"
                     : hitPct >= 80 ? "VT keeping up"
                     : "VT behind, Blend fallback on misses"))
+                quality.append(cont(vtLevelStatsLine()))
             } else {
                 quality.append(row("Smooth", smoothMode.name))
             }
@@ -3255,7 +4973,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             sections.append(section("QUALITY", quality))
             var out = outputRows
             if player.isHDR {
-                let kind = player.dvProfile >= 0 ? "Dolby Vision P\(player.dvProfile)"
+                let kind = player.dvProfile == 5 ? "Dolby Vision P5 (unsupported, approximate)"
+                    : player.dvProfile >= 0 ? "Dolby Vision P\(player.dvProfile)"
                     : player.isHLG ? "HLG" : "HDR10"
                 out.append(row("HDR", String(format: "%@  peak %.0f nits",
                                              kind, Double(smoothedPeak))))
@@ -3277,8 +4996,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             audio.append(row("Subs", st.subtitleLabel))
             sections.append(section("AUDIO", audio))
-            gpuStatsLock.lock(); let gpuAvg = gpuMsAvg; gpuStatsLock.unlock()
-            var perf = [row("GPU", String(format: "%.2f ms  Decode CPU %.2f ms", gpuAvg, st.decodeMsAvg))]
+            gpuStatsLock.lock(); let gpuAvg = gpuMsAvg
+            let gpuWait = gpuWaitMsAvg, gpuIdle = gpuIdleMsAvg
+            gpuStatsLock.unlock()
+            var perf = [row("GPU", String(format: "busy %.2f ms/draw  Decode CPU %.2f ms", gpuAvg, st.decodeMsAvg)),
+                        cont(String(format: "queue wait %.2f ms, idle-in-frame %.2f ms (wait/idle are not GPU work)", gpuWait, gpuIdle))]
             if !graphEnabled { perf.append(gpuPassesLine()) }
             sections.append(section("PERFORMANCE", perf))
         } else {
@@ -3290,6 +5012,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 row("Display", String(format: "%.1f Hz  Draw %.1f fps", refresh, drawFPS)),
             ]))
             sections.append(section("QUALITY", [
+                row("Combo", comboText()),
                 row("Scaler", "\(scalerName)  \(inW)x\(inH) -> \(scalerOutW)x\(scalerOutH)"),
                 row("Post", "\(postProfile.label)  Template \(templateText)"),
             ] + qualityTail))
@@ -3301,35 +5024,271 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         return sections.joined(separator: "\n\n")
     }
-    func toggleScaler() -> String {
+    // Plain-text stats snapshot for the Log button: timestamp,
+    // full file path, position, every picture setting in plain
+    // words, then the full Stats text (GPU/draw/p99/gen hit/
+    // detail/blends/scaler/blur/graph ms). Appended to
+    // ~/Desktop/ryumetal-log.txt so a snapshot can be shared as
+    // text instead of a photo of the Stats panel.
+    func logSnapshotText() -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss zzz"
+        let stamp = fmt.string(from: Date())
+        let pos = player?.clock() ?? 0
+        let dur = player?.duration ?? 0
+        var lines: [String] = []
+        lines.append("=== RyuMetal log \(stamp) ===")
+        lines.append("File: \(currentURL?.path ?? "-")")
+        lines.append(String(format: "Position: %.1f / %.1f s%@",
+                            pos, dur,
+                            (player?.isPaused ?? true) ? " (paused)" : ""))
+        lines.append("Settings: scaler pref \(scalerMode.label), effective \(effectiveScalerMode.label), VT-SR detail mode \(vtSRDetailMode.plain), bicubic smoothing \(bicubicSmoothingPlain) (real \(bicubicRealCount), gen \(bicubicGenCount), fallback \(bicubicFallbackCount), passes \(bicubicPassCount))\(scalerBypass ? " bypass" : "")"
+            + ", smooth \(effectiveSmoothName), VT match \(vtMatchEnabled ? "on" : "off Raw10 TEST"), \(vtPoolSerial ? "VT Pool1 serial (ordered, no flicker)" : "VT Pool2 concurrent (A/B, may flicker)"), VT gen stabilise \(vtStabLabel) applied \(vtStabAppliedCount) EMA \(vtStabEMACount) reset \(vtStabResetCount) fallback \(vtStabFallbackCount) fused blend+stab \(vtBlendStabFusedCount) fused-fallback \(vtBlendStabFallbackCount), post \(postProfile.label)"
+            + ", blur pref \(motionBlur.label) effective \(effectiveMotionBlur.label)"
+            + ", graph \(graphEnabled ? "on" : "off")"
+            + ", EDR \(edrActive ? "on" : "off")"
+            + ", SDR->HDR \(sdrExpansion.label)"
+            + ", template \(templateMode.label)\(appliedTemplateName.isEmpty ? "" : " -> \(appliedTemplateName)")")
+        lines.append("Combo: \(comboText())")
+        // One-variable flicker isolation markers: settings are
+        // already captured above in every snapshot, so each Log
+        // press is the marker; only the named setting changes
+        // between markers, everything else restored to baseline.
+        lines.append("Marker sequence (one variable from baseline; same scene ~10s each, press Log at each step, note flicker yes/no per step): 0 baseline -> 1 Smooth Off only -> restore Smooth, 2 Blur Off only -> restore Blur, 3 Post Off only -> restore Post, 4 Expansion Off only -> restore Expansion.")
+        lines.append("HUMAN VERDICT")
+        lines.append(humanStatsText())
+        lines.append("")
+        lines.append("AI DETAIL (full counters, not for human reading)")
+        lines.append(detailStatsText())
+        lines.append(gpuPassesLine())
+        lines.append("")
+        return lines.joined(separator: "\n") + "\n"
+    }
+    // Append one snapshot; returns the path for the OSD, nil on
+    // failure (OSD says so, nothing silently lost).
+    func appendLogSnapshot() -> String? {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop/ryumetal-log.txt").path
+        let text = logSnapshotText()
+        if FileManager.default.fileExists(atPath: path) {
+            guard let handle = FileHandle(forWritingAtPath: path)
+            else { return nil }
+            defer { try? handle.close() }
+            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(text.utf8))
+            } catch { return nil }
+        } else {
+            do {
+                try text.write(toFile: path, atomically: true,
+                               encoding: .utf8)
+            } catch { return nil }
+        }
+        print("RyuMetal log snapshot appended: \(path)")
+        fflush(stdout)
+        return path
+    }
+    // Scaler menu (click scaler button): Temporal / Spatial /
+    // VT-SR sharpness / bicubic smoothing, checkmarked, plain
+    // words. Right-click keeps cycling VT-SR sharpness as a
+    // shortcut; the menu is the primary, discoverable path.
+    // Selecting a VT-SR sharpness also selects the VT-SR scaler;
+    // selecting Temporal/Spatial keeps the sharpness + bicubic
+    // preferences for the return to VT-SR.
+    func setScalerMode(_ mode: ScalerMode) -> String {
         if scalerBypass && !forceScalerBypass {
             return "Scaler: Bypass (native)"
         }
-        // Manual choice wins: cycle Temporal -> Spatial -> VT-SR from
-        // the effective (possibly adaptive-Spatial) mode and disable
-        // adaptive for the session. Leaving a template bypass counts.
+        if mode == scalerMode && !forceScalerBypass {
+            return "Scaler: \(mode.label) (already)"
+        }
+        // Manual choice wins. Leaving a template bypass counts.
         forceScalerBypass = false
-        scalerMode = effectiveScalerMode.next
-        adaptiveSpatialActive = false
-        adaptiveOverrideForSession = true
-        adaptiveHighSince = nil; adaptiveLowSince = nil
-        needsTemporalReset = true
-        // Root cache identity includes the mode, but drop slots now so
-        // the first draw in the new mode can't reuse the old upscale.
-        upscaledCurPTS = -1; upscaledNextPTS = -1; upscaledCacheKey = ""
+        scalerMode = mode
+        // Global transition reset: fresh VT/VT-SR sessions, EMA/
+        // history reseeded, caches dropped; warmup hold when an
+        // interpolated mode is presenting (all scaler modes).
+        resetTemporalStateForTransition(
+            warmup: smoothMode == .vt || smoothMode == .rife
+                || smoothMode == .flow)
         if scalerMode == .vtsr, scalerOutW > 0, scalerOutH > 0 {
             maybeComputeVTSR(outW: scalerOutW, outH: scalerOutH)
         }
-        resetGovernor()
-        print("RyuMetal scaler manual -> \(scalerMode.label) (adaptive overridden for session)")
+        print("RyuMetal scaler manual -> \(scalerMode.label)")
         fflush(stdout)
         markManualOverride()
         saveState()
-        return "Scaler: \(scalerMode.label)"
+        return scalerMode == .vtsr
+            ? "Scaler: VT-SR, \(vtSRDetailMode.plain)"
+                + (bicubicSmoothingEnabled
+                   ? ", bicubic smoothing on (real+gen softened, same)"
+                   : "")
+            : "Scaler: \(scalerMode.label)"
+    }
+    func toggleScaler() -> String {
+        setScalerMode(effectiveScalerMode.next)
+    }
+    // One home for VT-SR detail / bicubic cache invalidation:
+    // real upscale slots, real/gen detail, upcoming precompute
+    // and gen slots all drop, so no stale-sharpness slot can
+    // present after a menu change (cache keys also carry the
+    // detail mode + bicubic label; this is belt and braces).
+    // Blur accum reseeds so modes never mix in the accumulation.
+    // No warmup hold: A/B switches skip it on purpose
+    // (first-second compare), as the old right-click cycle did.
+    func invalidateVTSRDetailCaches() {
+        upscaledCurPTS = -1; upscaledNextPTS = -1; upscaledCacheKey = ""
+        realDetailCurPTS = -1; realDetailNextPTS = -1; realDetailKey = ""
+        upcomingDetailTexture = nil; upcomingDetailPTS = -1
+        upcomingUpscaledTexture = nil; upcomingUpscaledPTS = -1
+        upcomingUpscaledKey = ""; upcomingUpscaledStabilized = false
+        genUpscaledKey = ""
+        genUpscaledTextures = [nil, nil, nil, nil]
+        genSlotBaseTextures = [nil, nil, nil, nil]
+        genSlotDetailTextures = [nil, nil, nil, nil]
+        vtSRDetailValid = false
+        vtSRDetailLastPTS = -1; vtSRDetailGeneration = -1
+        genDetailSmoothValid = false
+        genDetailLastCurPTS = -1e18; genDetailLastNextPTS = -1e18
+        genDetailLastAlpha = -1
+        resetVTStabHistory()
+        accumValid = false
+        cachedFrameTexture = nil; cachedFrameKey = nil
+        cacheCandidateKey = nil; cacheCandidateCount = 0
+    }
+    // Menu: VT-SR sharpness step. Also selects VT-SR (a scaler
+    // switch then runs the full transition reset + manual
+    // override/save via setScalerMode). Already on VT-SR: detail
+    // change only, session-only like before (Raw/Detail0 test
+    // modes must not stick across launches), no template
+    // rewrite.
+    func setVTSRDetailMode(_ mode: VTSRDetailMode) -> String {
+        let scalerSwitch = scalerMode != .vtsr || forceScalerBypass
+        if mode == vtSRDetailMode && !scalerSwitch {
+            return "VT-SR detail: \(mode.plain) (already)"
+        }
+        vtSRDetailMode = mode
+        print("RyuMetal VT-SR detail mode -> \(mode.label)")
+        fflush(stdout)
+        if scalerSwitch {
+            let scalerOSD = setScalerMode(.vtsr)
+            if scalerMode != .vtsr {
+                // Native bypass: sharpness stored for VT-SR use.
+                return scalerOSD + " (VT-SR sharpness \(mode.menuTitle) stored)"
+            }
+        } else {
+            invalidateVTSRDetailCaches()
+        }
+        return "VT-SR detail: \(mode.plain)"
+            + (bicubicSmoothingEnabled
+               ? ", bicubic smoothing on (real+gen softened, same)"
+               : "")
+    }
+    // Right-click shortcut: cycle sharpness Soft15 -> Medium25
+    // -> Strong50 -> Detail0 -> Raw -> Soft15, selecting VT-SR.
+    func cycleVTSRDetailMode() -> String {
+        setVTSRDetailMode(vtSRDetailMode.next)
+    }
+    // Menu: bicubic smoothing off/on. Persisted globally (like
+    // Graph, not template/per-file); default Off. Toggling
+    // while Temporal/Spatial only stores the preference -- it
+    // applies on VT-SR, real+gen same strength.
+    func setBicubicSmoothing(_ on: Bool) -> String {
+        if on == bicubicSmoothingEnabled {
+            return "Bicubic smoothing: \(on ? "On" : "Off") (already)"
+        }
+        bicubicSmoothingEnabled = on
+        bicubicSmoothingDirty = true
+        invalidateVTSRDetailCaches()
+        saveState()
+        print("RyuMetal bicubic smoothing -> \(on ? "on" : "off")")
+        fflush(stdout)
+        if scalerMode != .vtsr {
+            return on
+                ? "Bicubic smoothing: On (applies on VT-SR: real+gen softened, same)"
+                : "Bicubic smoothing: Off"
+        }
+        return on
+            ? "Bicubic smoothing: On -- VT-SR real + generated frames both softened, same strength"
+            : "Bicubic smoothing: Off -- VT-SR sharpness as set (Soft 15% default)"
+    }
+    // Right-click Stats: VT A/B cycle. Session-only, always
+    // starts at the default. Match+Stab50+Pool1 (default: one VT
+    // session, pairs in PTS order, full speed) ->
+    // Raw10+Stab50+Pool1 -> Match+Stab0+Pool1 (pure VT gen
+    // baseline) -> Match+Stab75+Pool1 -> Match+Stab50+Pool2
+    // (concurrent 2-session A/B, may flicker) -> back to
+    // default. Only the last step toggles the pool, so every
+    // other step changes one variable against the Pool1
+    // baseline. A match change drops base/upscale/detail/gen
+    // caches (real base domain
+    // changes); a strength-only change drops gen slots only, so
+    // the A/B does not reset Temporal history. A pool change
+    // drops every cached gen pair (pairs generated by the other
+    // pool mode must not mix into the A/B) and bumps genEpoch
+    // so in-flight pairs from the old mode are discarded. Blur
+    // accum reseeds and EMA history resets either way.
+    func cycleVTStabTest() -> String {
+        let wasMatch = vtMatchEnabled
+        let wasSerial = vtPoolSerial
+        switch (vtMatchEnabled, vtStabStrength, vtPoolSerial) {
+        case (true, 0.5, true): // default -> Raw10+Stab50+Pool1
+            vtMatchEnabled = false; vtStabStrength = 0.5
+            vtPoolSerial = true
+        case (false, _, _): // -> Match+Stab0+Pool1
+            vtMatchEnabled = true; vtStabStrength = 0
+            vtPoolSerial = true
+        case (true, 0, _): // -> Match+Stab75+Pool1
+            vtStabStrength = 0.75; vtPoolSerial = true
+        case (true, 0.75, _): // -> Match+Stab50+Pool2 (A/B)
+            vtStabStrength = 0.5; vtPoolSerial = false
+        default: // Pool2 (or any stray state) -> Pool1 default
+            vtMatchEnabled = true; vtStabStrength = 0.5
+            vtPoolSerial = true
+        }
+        if vtPoolSerial != wasSerial {
+            genLock.lock()
+            genCache.removeAll(); genEpoch += 1
+            genLock.unlock()
+            genPhaseCacheKey = ""; genPhaseTextures = [nil, nil, nil]
+            genPhaseChromaKey = ""
+            genPhaseChromaTextures = [nil, nil, nil]
+            if smoothMode == .vt { maybeComputeGenerated() }
+        }
+        if vtMatchEnabled != wasMatch {
+            vtMatchCurPTS = -1; vtMatchNextPTS = -1
+            upscaledCurPTS = -1; upscaledNextPTS = -1; upscaledCacheKey = ""
+            chromaCurPTS = -1; chromaNextPTS = -1
+            realDetailCurPTS = -1; realDetailNextPTS = -1; realDetailKey = ""
+            needsTemporalReset = true
+            scalerEncodeIndex = 0
+            temporalLastEncodedPTS = -1e18
+            temporalLastEncodedGeneration = -1
+        }
+        genUpscaledKey = ""
+        genDetailSmoothValid = false
+        resetVTStabHistory()
+        accumValid = false
+        print("RyuMetal VT test -> \(vtStabLabel)")
+        fflush(stdout)
+        switch vtStabLabel {
+        case "Match+Stab50+Pool2":
+            return "VT Pool2 concurrent (A/B, may flicker): 2 sessions, "
+                + "pairs may run out of order -- right-click Stats again "
+                + "for Pool1 serial default"
+        case "Raw10+Stab50+Pool1":
+            return "VT test Raw10+Stab50+Pool1: real straight 10-bit, gen stabilised 50%, pairs in order"
+        case "Match+Stab0+Pool1":
+            return "VT test Match+Stab0+Pool1: pure VT gen, no stabilise (baseline), pairs in order"
+        case "Match+Stab75+Pool1":
+            return "VT test Match+Stab75+Pool1: stronger stabilise, watch motion ghosting, pairs in order"
+        default:
+            return "VT Pool1 serial (ordered, no flicker): Match+Stab50 "
+                + "default, one session, pairs in order at full speed"
+        }
     }
     func cyclePostProfile() -> String {
         postProfile = postProfile.next
-        resetGovernor()
         markManualOverride()
         saveState()
         print("RyuMetal post -> \(postProfile.rawValue)"); fflush(stdout)
@@ -3373,11 +5332,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         cacheCandidateKey = nil; cacheCandidateCount = 0
         hdrOutTexture = nil; hdrNextTexture = nil; interpTexture = nil
         tonemappedCurPTS = -1; tonemappedNextPTS = -1
-        scaler = nil; temporalScaler = nil; midTexture = nil
+        sdrConvertedCurPTS = -1; sdrConvertedNextPTS = -1
         scalerInW = 0; scalerInH = 0; scalerOutW = 0; scalerOutH = 0
-        needsTemporalReset = true
-        vtSpatialScaler = nil; vtSpatialKey = ""
-        genUpscaledTextures = [nil, nil, nil]; genUpscaledKey = ""
+        resetScalerHistoriesForTransition()
+        accumValid = false; accumLastPTS = -1
+        expansionPeakEMA = 0; expansionPeakFrozenPTS = -1
+        resetVTStabHistory()
         print("RyuMetal EDR: \(wantEDR ? "active rgba16Float extendedLinearSRGB" : "SDR bgra8") headroom=\(String(format: "%.2f", headroom))x pref=\(edrEnabled)")
         fflush(stdout)
     }
@@ -3396,6 +5356,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     func cycleSDRExpansion() -> String {
         sdrExpansion = sdrExpansion.next
+        expansionPeakEMA = 0; expansionPeakFrozenPTS = -1 // snap to new mode
         globalSDRExpansionDefault = sdrExpansion
         cachedFrameTexture = nil; cachedFrameKey = nil
         cacheCandidateKey = nil; cacheCandidateCount = 0
@@ -3429,7 +5390,6 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     func cycleMotionBlur() -> String {
         motionBlur = motionBlur.next
-        resetGovernor()
         globalMotionBlurDefault = motionBlur
         accumValid = false
         cachedFrameTexture = nil; cachedFrameKey = nil
@@ -3449,21 +5409,35 @@ final class Renderer: NSObject, MTKViewDelegate {
         case .blend:
             if tooWide {
                 // 4K test path: Flow/RIFE stay capped, VT is allowed.
-                smoothMode = .vt; maybeComputeGenerated()
+                smoothMode = .vt
             } else {
-                smoothMode = .flow; maybeComputeFlow()
+                smoothMode = .flow
             }
-        case .flow: smoothMode = .vt; maybeComputeGenerated(); maybeComputeFlow()
+        case .flow: smoothMode = .vt
         case .vt:
             if !tooWide, Self.rifeModelURL() != nil {
-                smoothMode = .rife; maybeComputeGenerated(); maybeComputeFlow()
+                smoothMode = .rife
             } else {
                 smoothMode = .off
                 print("RyuMetal smooth: RIFE skipped (no RIFE.mlpackage in ~/Library/Application Support/RyuMetal or ~/.config/ryumetal)"); fflush(stdout)
             }
         case .rife: smoothMode = .off
         }
-        alphaLogCount = 0; lastAlphaPair = nil; lastAlpha = -1
+        // Global transition reset before any lookahead compute:
+        // entering VT/RIFE/Flow gets fresh sessions + warmup hold
+        // exactly like a seek (stale session state from before the
+        // switch is the same cause); Blend/Off reseed without hold.
+        resetTemporalStateForTransition(
+            warmup: smoothMode == .vt || smoothMode == .rife
+                || smoothMode == .flow)
+        if smoothMode == .vt || smoothMode == .rife {
+            maybeComputeGenerated()
+        }
+        if smoothMode == .flow || smoothMode == .vt
+            || smoothMode == .rife {
+            maybeComputeFlow()
+        }
+        alphaLogCount = 0
         flowLock.lock(); flowSlowWarned = false; flowLock.unlock()
         globalSmoothDefault = smoothMode // explicit choice = new-file default
         markManualOverride()
@@ -3474,7 +5448,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // One-click Off (right-click on Smooth button), from any state.
     func setSmoothOff() -> String {
         smoothMode = .off
-        alphaLogCount = 0; lastAlphaPair = nil; lastAlpha = -1
+        alphaLogCount = 0
+        resetTemporalStateForTransition(warmup: false)
         flowLock.lock(); flowSlowWarned = false; flowLock.unlock()
         globalSmoothDefault = .off
         markManualOverride()
@@ -3660,7 +5635,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 for (int dx = -1; dx <= 1; dx++) {
                     half3 n = toYCbCr(tile[(int(cy) + dy) * 18 + (int(cx) + dx)].rgb);
                     half lumaDiff = n.x - center.x;
-                    half w = exp(-lumaDiff * lumaDiff * 400.0h)
+                    half w = exp2(-lumaDiff * lumaDiff * 577.078h)
                            * (dx == 0 && dy == 0 ? 1.0h : (dx == 0 || dy == 0 ? 0.7h : 0.5h));
                     chromaSum += n.yz * w;
                     weightSum += w;
@@ -3812,6 +5787,697 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
+    // Detail transfer kernel (root flicker fix): out = genSpatial +
+    // clamp(k * (warp - lowpass(warp)), +-0.08), where warp is the
+    // upscaled real pair (Temporal/VT-SR) warped/blended to the gen
+    // phase. Only high frequencies move, so gen motion/colour stay
+    // the VT phase's own; detail fades out where |warp - gen| is
+    // large (occlusion / motion mismatch) so blend double-edges do
+    // not ghost onto the gen frame. SDR bgra8 root path only.
+    func makeGenDetailPipeline() {
+        // v2 (2026-12-28): v1 ran Spatial + full-4K warp + 10-tap
+        // detail per phase = GPU 25.18ms Draw 74.7. Detail is
+        // high-frequency only, so extract it at half res (native
+        // 1080p for 4K out): blend upscaled pair sampled at 2x,
+        // highpass, store signed detail offset by DETAIL_NEUTRAL.
+        // bgra8 detail textures: 0.5 quantizes to 128/255, so a
+        // 0.5 bias read back as +0.5 code of fake detail on every
+        // gen frame (real frames have none) -- a systematic
+        // real/gen level step in flat areas (2026-12-28 audit).
+        // Neutral is exactly 128/255 in every extract/apply site.
+        // Apply kernel
+        // fuses bilinear gen-base upscale + detail upsample in ONE
+        // 4K pass, replacing MetalFX Spatial for gen phases.
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct GenDetailUniforms { float alpha; float strength;
+                                   float clampAmt; float smoothKeep; };
+        constant float DETAIL_NEUTRAL = 128.0 / 255.0;
+        // Hardware bilinear (was manual 4-read per sample: detailHalf
+        // did 40 reads/half-res texel, apply 8 reads/4K texel).
+        constexpr sampler detailSampler(coord::normalized,
+                                        filter::linear,
+                                        mip_filter::linear,
+                                        address::clamp_to_edge);
+        static float4 sampleB(texture2d<float, access::sample> tex, float2 pos) {
+            // pos is texel-centre coords (integer = centre), as before.
+            return tex.sample(detailSampler,
+                (pos + 0.5) / float2(tex.get_width(), tex.get_height()));
+        }
+        kernel void genDetailHalf(texture2d<float, access::sample> upCur [[texture(0)]],
+                                  texture2d<float, access::sample> upNext [[texture(1)]],
+                                  texture2d<float, access::write> outTex [[texture(2)]],
+                                  texture2d<float, access::read> prevDetail [[texture(3)]],
+                                  constant GenDetailUniforms &u [[buffer(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+            float2 scale = float2(upCur.get_width(), upCur.get_height())
+                         / float2(outTex.get_width(), outTex.get_height());
+            float2 c = (float2(gid) + 0.5) * scale - 0.5;
+            float3 warp = mix(sampleB(upCur, c).rgb, sampleB(upNext, c).rgb, u.alpha);
+            float r = max(scale.x, scale.y);
+            float3 low = float3(0.0);
+            low += mix(sampleB(upCur, c + float2(r,0)).rgb, sampleB(upNext, c + float2(r,0)).rgb, u.alpha);
+            low += mix(sampleB(upCur, c - float2(r,0)).rgb, sampleB(upNext, c - float2(r,0)).rgb, u.alpha);
+            low += mix(sampleB(upCur, c + float2(0,r)).rgb, sampleB(upNext, c + float2(0,r)).rgb, u.alpha);
+            low += mix(sampleB(upCur, c - float2(0,r)).rgb, sampleB(upNext, c - float2(0,r)).rgb, u.alpha);
+            low *= 0.25;
+            float3 detail = clamp((warp - low) * u.strength,
+                                  float3(-u.clampAmt), float3(u.clampAmt));
+            // VT-SR temporal stabilisation: NE super-res detail is
+            // inconsistent frame to frame, so raw transferred detail
+            // flickers even though it is cached per slot. EMA with
+            // the previous slot's detail (same half-res grid) damps
+            // the jump; smoothKeep 0 = Temporal/Spatial unchanged.
+            if (u.smoothKeep > 0.001
+                && gid.x < prevDetail.get_width()
+                && gid.y < prevDetail.get_height()) {
+                float3 prev = prevDetail.read(gid).rgb - DETAIL_NEUTRAL;
+                detail = mix(detail, prev, u.smoothKeep);
+            }
+            outTex.write(float4(detail + DETAIL_NEUTRAL, 1.0), gid);
+        }
+        kernel void genDetailApply(texture2d<float, access::sample> genTex [[texture(0)]],
+                                   texture2d<float, access::sample> detailTex [[texture(1)]],
+                                   texture2d<float, access::write> outTex [[texture(2)]],
+                                   constant GenDetailUniforms &u [[buffer(0)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+            float2 uv = (float2(gid) + 0.5) / float2(outTex.get_width(), outTex.get_height());
+            float3 base = sampleB(genTex, uv * float2(genTex.get_width(), genTex.get_height()) - 0.5).rgb;
+            float3 detail = sampleB(detailTex, uv * float2(detailTex.get_width(), detailTex.get_height()) - 0.5).rgb - DETAIL_NEUTRAL;
+            outTex.write(float4(clamp(base + detail, float3(0.0), float3(1.0)), 1.0), gid);
+        }
+        // Real-frame detail extract (replaces mip-band v3, removed
+        // 2026-12-28: mipmapped slots + generateMipmaps raised
+        // scaler and warp ms, total GPU got worse). Half-res
+        // high-frequency detail of ONE upscaled real frame, clamp
+        // +-0.10, stored offset by DETAIL_NEUTRAL (128/255, exact
+        // bgra8 neutral; 0.5 read back as +0.5 code). Once per real
+        // frame, cached per PTS; gen detail is the exact-alpha
+        // blend of the cur/next real details in the post tile
+        // (strength/clamp applied there), so no gen slot re-reads
+        // the 4K pair and no mip chain is generated. Band/lowpass
+        // geometry identical to the legacy per-slot extract.
+        kernel void realDetailExtract(texture2d<float, access::sample> upTex [[texture(0)]],
+                                      texture2d<float, access::write> outTex [[texture(1)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+            float2 scale = float2(upTex.get_width(), upTex.get_height())
+                         / float2(outTex.get_width(), outTex.get_height());
+            float2 c = (float2(gid) + 0.5) * scale - 0.5;
+            float3 centre = sampleB(upTex, c).rgb;
+            float r = max(scale.x, scale.y);
+            float3 low = (sampleB(upTex, c + float2(r,0)).rgb
+                        + sampleB(upTex, c - float2(r,0)).rgb
+                        + sampleB(upTex, c + float2(0,r)).rgb
+                        + sampleB(upTex, c - float2(0,r)).rgb) * 0.25;
+            float3 d = clamp(centre - low, float3(-0.10), float3(0.10));
+            outTex.write(float4(d + DETAIL_NEUTRAL, 1.0), gid);
+        }
+        // VT-SR real detail extract: raw detail D (full strength,
+        // clamp +-0.10) and EMA detail S, half res, one pass.
+        // Apply replaces raw detail with 50% of S -- exactly the
+        // amount/smoothing gen detail had, now on real frames too,
+        // so real and gen detail match and NE frame-to-frame
+        // detail jumps are damped on both.
+        kernel void vtSRDetailExtract(texture2d<float, access::sample> rawTex [[texture(0)]],
+                                      texture2d<float, access::write> outD [[texture(1)]],
+                                      texture2d<float, access::write> outS [[texture(2)]],
+                                      texture2d<float, access::read> prevS [[texture(3)]],
+                                      constant GenDetailUniforms &u [[buffer(0)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= outD.get_width() || gid.y >= outD.get_height()) return;
+            float2 scale = float2(rawTex.get_width(), rawTex.get_height())
+                         / float2(outD.get_width(), outD.get_height());
+            float2 c = (float2(gid) + 0.5) * scale - 0.5;
+            float3 centre = sampleB(rawTex, c).rgb;
+            float r = max(scale.x, scale.y);
+            float3 low = (sampleB(rawTex, c + float2(r,0)).rgb
+                        + sampleB(rawTex, c - float2(r,0)).rgb
+                        + sampleB(rawTex, c + float2(0,r)).rgb
+                        + sampleB(rawTex, c - float2(0,r)).rgb) * 0.25;
+            float3 d = clamp(centre - low,
+                             float3(-u.clampAmt), float3(u.clampAmt));
+            float3 sm = d;
+            if (u.smoothKeep > 0.001
+                && gid.x < prevS.get_width()
+                && gid.y < prevS.get_height()) {
+                float3 prev = prevS.read(gid).rgb - DETAIL_NEUTRAL;
+                sm = mix(d, prev, u.smoothKeep);
+            }
+            outD.write(float4(d + DETAIL_NEUTRAL, 1.0), gid);
+            outS.write(float4(sm + DETAIL_NEUTRAL, 1.0), gid);
+        }
+        // applyScale: 0.5 = stabilised, 0 = Detail0 test (raw
+        // detail removed, nothing added back: base only).
+        kernel void vtSRDetailApply(texture2d<float, access::read> rawTex [[texture(0)]],
+                                    texture2d<float, access::sample> detailD [[texture(1)]],
+                                    texture2d<float, access::sample> detailS [[texture(2)]],
+                                    texture2d<float, access::write> outTex [[texture(3)]],
+                                    constant float &applyScale [[buffer(0)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+            float2 uv = (float2(gid) + 0.5)
+                      / float2(outTex.get_width(), outTex.get_height());
+            float3 d = detailD.sample(detailSampler, uv).rgb - DETAIL_NEUTRAL;
+            float3 sm = detailS.sample(detailSampler, uv).rgb - DETAIL_NEUTRAL;
+            float3 rgb = rawTex.read(gid).rgb - d + applyScale * sm;
+            outTex.write(float4(clamp(rgb, float3(0.0), float3(1.0)), 1.0), gid);
+        }
+        // Bicubic smoothing (VT-SR sharpness), fused 2-pass
+        // (2026-12-28, was 3 passes: box down + bicubic up-H
+        // wide intermediate + bicubic up-V blend, 5x per pair
+        // at 4K = real slot + 4 gen slot builds). Pass 1 box-
+        // downsamples to half res as ONE hardware bilinear
+        // sample at the 2x2 block centre (identical 0.25x4
+        // weights). Pass 2 is the separable Catmull-Rom
+        // bicubic upsample + 50% blend in ONE 4K pass, each
+        // thread writing a 2x2 output block: the block's tap
+        // union is 5x5 half-res texels (25 reads per 4
+        // outputs, vs 16 reads/output direct and vs the old
+        // wide intermediate write+read). NOTE: the linear-
+        // filter bicubic grouping trick does NOT apply to
+        // Catmull-Rom (negative lobes push the grouped sample
+        // outside its tap pair; that trick is B-spline only)
+        // -- verified numerically, do not retry. Same kernel/
+        // strength on cached real VT-SR slot and cached
+        // generated-slot base, once per frame/slot build
+        // (never per vsync), so real/gen sharpness cannot
+        // alternate. Only difference from the 3-pass version:
+        // no bgra8 clamp/quantize of the wide intermediate
+        // (interior math identical).
+        static float4 catmullRomWeights(float f) {
+            float f2 = f * f;
+            float f3 = f2 * f;
+            return float4(-0.5 * f + f2 - 0.5 * f3,
+                          1.0 - 2.5 * f2 + 1.5 * f3,
+                          0.5 * f + 2.0 * f2 - 1.5 * f3,
+                          -0.5 * f2 + 0.5 * f3);
+        }
+        kernel void bicubicDown(texture2d<float, access::sample> inTex [[texture(0)]],
+                                texture2d<float, access::write> outTex [[texture(1)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+            // Bilinear sample at the 2x2 block centre = box
+            // average of the 4 texels (0.25 each), as before.
+            float3 avg = sampleB(inTex,
+                                 float2(gid) * 2.0 + 0.5).rgb;
+            outTex.write(float4(avg, 1.0), gid);
+        }
+        // gid = 2x2 block origin / 2. Half/out ratio is ~0.5
+        // (< 1), so the second output's tap base is the first
+        // base or base+1 per axis; tap union = 5x5 from
+        // (baseX-1, baseY-1), edge-clamped on load (same
+        // clamp the old per-tap reads used).
+        kernel void bicubicUpBlend(texture2d<float, access::read> halfTex [[texture(0)]],
+                                   texture2d<float, access::read> origTex [[texture(1)]],
+                                   texture2d<float, access::write> outTex [[texture(2)]],
+                                   constant float &blend [[buffer(0)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+            int2 o0 = int2(gid) * 2;
+            int2 outSize = int2(outTex.get_width(),
+                                outTex.get_height());
+            if (o0.x >= outSize.x || o0.y >= outSize.y) return;
+            float2 scale = float2(halfTex.get_width(),
+                                  halfTex.get_height())
+                         / float2(outSize);
+            float2 pos0 = (float2(o0) + 0.5) * scale - 0.5;
+            float2 pos1 = pos0 + scale; // output o0 + (1,1)
+            float2 base0 = floor(pos0);
+            float2 base1 = floor(pos1);
+            int dx = clamp(int(base1.x - base0.x), 0, 1);
+            int dy = clamp(int(base1.y - base0.y), 0, 1);
+            float4 wx0 = catmullRomWeights(pos0.x - base0.x);
+            float4 wx1 = catmullRomWeights(pos1.x - base1.x);
+            float4 wy0 = catmullRomWeights(pos0.y - base0.y);
+            float4 wy1 = catmullRomWeights(pos1.y - base1.y);
+            int2 maxHalf = int2(halfTex.get_width() - 1,
+                                halfTex.get_height() - 1);
+            float3 t[5][5];
+            for (int j = 0; j < 5; j++) {
+                for (int i = 0; i < 5; i++) {
+                    int2 c = clamp(int2(base0) - 1 + int2(i, j),
+                                   int2(0), maxHalf);
+                    t[j][i] = halfTex.read(uint2(c)).rgb;
+                }
+            }
+            // Horizontal sums per tap row: output x0 (offset
+            // 0), output x1 at offset 0 and offset 1 (select
+            // by dx; static indices keep t in registers).
+            float3 hx0[5]; float3 hx1a[5]; float3 hx1b[5];
+            for (int j = 0; j < 5; j++) {
+                hx0[j] = t[j][0] * wx0.x + t[j][1] * wx0.y
+                       + t[j][2] * wx0.z + t[j][3] * wx0.w;
+                hx1a[j] = t[j][0] * wx1.x + t[j][1] * wx1.y
+                        + t[j][2] * wx1.z + t[j][3] * wx1.w;
+                hx1b[j] = t[j][1] * wx1.x + t[j][2] * wx1.y
+                        + t[j][3] * wx1.z + t[j][4] * wx1.w;
+            }
+            float3 col0[5]; float3 col1[5];
+            for (int j = 0; j < 5; j++) {
+                col0[j] = hx0[j];
+                col1[j] = dx == 1 ? hx1b[j] : hx1a[j];
+            }
+            // Vertical combine: y0 rows 0-3, y1 rows dy..dy+3.
+            float3 low00 = col0[0] * wy0.x + col0[1] * wy0.y
+                         + col0[2] * wy0.z + col0[3] * wy0.w;
+            float3 low10 = col1[0] * wy0.x + col1[1] * wy0.y
+                         + col1[2] * wy0.z + col1[3] * wy0.w;
+            float3 low01a = col0[0] * wy1.x + col0[1] * wy1.y
+                          + col0[2] * wy1.z + col0[3] * wy1.w;
+            float3 low01b = col0[1] * wy1.x + col0[2] * wy1.y
+                          + col0[3] * wy1.z + col0[4] * wy1.w;
+            float3 low11a = col1[0] * wy1.x + col1[1] * wy1.y
+                          + col1[2] * wy1.z + col1[3] * wy1.w;
+            float3 low11b = col1[1] * wy1.x + col1[2] * wy1.y
+                          + col1[3] * wy1.z + col1[4] * wy1.w;
+            float3 low01 = dy == 1 ? low01b : low01a;
+            float3 low11 = dy == 1 ? low11b : low11a;
+            float3 lows[4] = { low00, low10, low01, low11 };
+            for (int k = 0; k < 4; k++) {
+                int2 o = o0 + int2(k & 1, k >> 1);
+                if (o.x >= outSize.x || o.y >= outSize.y) continue;
+                float3 rgb = mix(origTex.read(uint2(o)).rgb,
+                                 clamp(lows[k], float3(0.0),
+                                       float3(1.0)),
+                                 blend);
+                outTex.write(float4(clamp(rgb, float3(0.0),
+                                          float3(1.0)), 1.0),
+                             uint2(o));
+            }
+        }
+        """
+        if let lib = try? device.makeLibrary(source: src, options: nil) {
+            if let fn = lib.makeFunction(name: "genDetailHalf") {
+                genDetailPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "genDetailApply") {
+                genDetailApplyPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "realDetailExtract") {
+                realDetailExtractPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "vtSRDetailExtract") {
+                vtSRDetailExtractPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "vtSRDetailApply") {
+                vtSRDetailApplyPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "bicubicDown") {
+                bicubicDownPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "bicubicUpBlend") {
+                bicubicUpPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+        }
+        if bicubicDownPipeline == nil || bicubicUpPipeline == nil {
+            print("RyuMetal bicubic smoothing pipeline unavailable; VT-SR unsoftened (labelled fallback in Log)")
+            fflush(stdout)
+        }
+        if genDetailPipeline == nil || genDetailApplyPipeline == nil {
+            print("RyuMetal gen detail pipeline unavailable; gen Spatial only")
+            fflush(stdout)
+        }
+        if vtSRDetailExtractPipeline == nil || vtSRDetailApplyPipeline == nil {
+            print("RyuMetal VT-SR real detail stabilisation unavailable; real VT-SR raw (flicker risk)")
+            fflush(stdout)
+        }
+    }
+    // Warp/blend the upscaled real pair to alpha into out (output
+    // space, interpOut). Shared by the root warp fallback and the
+    // gen detail transfer (phase alpha). Flow only when a flow field
+    // for this pair is ready; behind a working VT/RIFE none is
+    // computed, so detail warp is normally a phase blend and the
+    // detail kernel's mismatch fade carries the occlusion guard.
+    func encodeOutputWarp(cmd: MTLCommandBuffer, upCur: MTLTexture,
+                          upNext: MTLTexture, flow: MTLTexture?,
+                          useFlow: Bool, alpha: Float,
+                          scaleX: Float, scaleY: Float,
+                          out: MTLTexture) -> Bool {
+        guard let outputInterpPipeline,
+              out.width == upCur.width, out.height == upCur.height,
+              upNext.width == upCur.width, upNext.height == upCur.height,
+              let enc = cmd.makeComputeCommandEncoder() else { return false }
+        struct OutInterpUniforms { var alpha: Float; var useFlow: Int32
+                                   var flowScale: Float; var flowSign: Float
+                                   var scaleX: Float; var scaleY: Float
+                                   var pad0: Float; var pad1: Float }
+        var u = OutInterpUniforms(alpha: alpha, useFlow: useFlow ? 1 : 0,
+                                  flowScale: 4.0, flowSign: -1.0,
+                                  scaleX: scaleX, scaleY: scaleY,
+                                  pad0: 0, pad1: 0)
+        enc.setComputePipelineState(outputInterpPipeline)
+        enc.setTexture(upCur, index: 0)
+        enc.setTexture(upNext, index: 1)
+        enc.setTexture(flow ?? upNext, index: 2)
+        enc.setTexture(out, index: 3)
+        enc.setBytes(&u, length: MemoryLayout<OutInterpUniforms>.size, index: 0)
+        enc.dispatchThreads(MTLSize(width: out.width, height: out.height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        return true
+    }
+    // Half-res detail extract. strength/clamp/smoothing are per
+    // scaler mode (caller, reduced since Spatial base):
+    // stabilised VT-SR 50%, raw VT-SR 25% + EMA, Temporal 40%,
+    // Spatial 20%. Legacy per-slot detail extract into a
+    // caller-owned half-res texture. Now only the VT-SR
+    // raw-pair path (25% + EMA, where
+    // smoothing is across gen slots) and fallbacks use it; the
+    // normal path extracts real-frame detail once per real frame
+    // (ensureRealDetail) and blends it in the post tile. No mip
+    // generation anywhere (removed 2026-12-28, it raised GPU).
+    func encodeGenDetailExtract(cmd: MTLCommandBuffer,
+                                upCur: MTLTexture, upNext: MTLTexture,
+                                alpha: Float, detailTex: MTLTexture,
+                                strength: Float, clampAmt: Float,
+                                smooth: Bool,
+                                curPTS: Double = -1,
+                                nextPTS: Double = -1) -> Bool {
+        guard upCur.pixelFormat == .bgra8Unorm,
+              upNext.pixelFormat == .bgra8Unorm,
+              detailTex.pixelFormat == .bgra8Unorm else { return false }
+        let dw = detailTex.width, dh = detailTex.height
+        if genDetailPrevTexture?.width != dw
+            || genDetailPrevTexture?.height != dh {
+            genDetailSmoothValid = false // recreated below: no history
+        }
+        ensureBGRAtexture(&genDetailPrevTexture, width: dw, height: dh)
+        guard let prevDetailTex = genDetailPrevTexture,
+              let pipeline = genDetailPipeline,
+              let enc = cmd.makeComputeCommandEncoder() else { return false }
+        // Raw-pair EMA continuity (same gate as VT gen stabilise):
+        // history only blends for the same pair at advancing alpha
+        // or the immediately following pair; a slot/pair jump
+        // (prebuild racing presentation, dropped pair) reseeds
+        // instead of blending detail from a non-adjacent slot.
+        if smooth, genDetailSmoothValid, curPTS >= 0 {
+            let samePair = curPTS == genDetailLastCurPTS
+                && alpha > genDetailLastAlpha + 0.001
+            let nextPair = abs(curPTS - genDetailLastNextPTS) < 0.001
+                && alpha < 0.5
+            if !samePair && !nextPair {
+                genDetailSmoothValid = false
+                genDetailOrderResetCount += 1
+            }
+        }
+        let smoothKeep: Float = (smooth && genDetailSmoothValid) ? 0.55 : 0
+        struct GenDetailUniforms { var alpha: Float; var strength: Float
+                                   var clampAmt: Float; var smoothKeep: Float }
+        var u = GenDetailUniforms(alpha: alpha, strength: strength,
+                                  clampAmt: clampAmt, smoothKeep: smoothKeep)
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(upCur, index: 0); enc.setTexture(upNext, index: 1)
+        enc.setTexture(detailTex, index: 2)
+        enc.setTexture(prevDetailTex, index: 3)
+        enc.setBytes(&u, length: MemoryLayout<GenDetailUniforms>.size, index: 0)
+        enc.dispatchThreads(MTLSize(width: dw, height: dh, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        if smooth {
+            // Detail texture is cached per slot now, so EMA history
+            // is a copy (half-res; smooth path is the raw-pair
+            // VT-SR fallback only -- stabilised pair needs no EMA).
+            if let blit = cmd.makeBlitCommandEncoder() {
+                blit.copy(from: detailTex, to: prevDetailTex)
+                blit.endEncoding()
+            }
+            genDetailSmoothValid = true
+            genDetailLastCurPTS = curPTS
+            genDetailLastNextPTS = nextPTS
+            genDetailLastAlpha = alpha
+            if smoothKeep > 0 { genDetailSmoothCount += 1 }
+        } else {
+            genDetailSmoothValid = false
+            genDetailLastCurPTS = -1e18; genDetailLastNextPTS = -1e18
+            genDetailLastAlpha = -1
+        }
+        return true
+    }
+    // Half-res detail of one upscaled real frame, cached per PTS
+    // with cur/next swap mirroring upscaledCached: each real
+    // frame is extracted once (as next, then reused as cur), so
+    // extract cost is ~1 per pair instead of 1 per gen slot
+    // re-reading both 4K pair textures. Caller (warp node) runs
+    // it only when a generated slot will actually present, and
+    // after the scaler node committed the upscaled pair.
+    func ensureRealDetail(cmd: MTLCommandBuffer, frame: VideoFrame,
+                          upTex: MTLTexture, next: Bool,
+                          upcoming: Bool = false) -> MTLTexture? {
+        guard let realDetailExtractPipeline,
+              upTex.pixelFormat == .bgra8Unorm else { return nil }
+        let dw = max(1, upTex.width / 2), dh = max(1, upTex.height / 2)
+        if !upcoming, upcomingValid(frame), upcomingDetailPTS == frame.pts,
+           let t = upcomingDetailTexture, t.width == dw, t.height == dh {
+            if next {
+                upcomingDetailTexture = realDetailNextTexture
+                realDetailNextTexture = t; realDetailNextPTS = frame.pts
+            } else {
+                upcomingDetailTexture = realDetailCurTexture
+                realDetailCurTexture = t; realDetailCurPTS = frame.pts
+            }
+            upcomingDetailPTS = -1
+            return t
+        }
+        if next, realDetailCurPTS == frame.pts,
+           let t = realDetailCurTexture, t.width == dw, t.height == dh {
+            swap(&realDetailCurTexture, &realDetailNextTexture)
+            swap(&realDetailCurPTS, &realDetailNextPTS)
+            return t
+        }
+        if !next, realDetailNextPTS == frame.pts,
+           let t = realDetailNextTexture, t.width == dw, t.height == dh {
+            swap(&realDetailCurTexture, &realDetailNextTexture)
+            swap(&realDetailCurPTS, &realDetailNextPTS)
+            return t
+        }
+        if next, realDetailNextPTS == frame.pts,
+           let t = realDetailNextTexture, t.width == dw, t.height == dh {
+            return t
+        }
+        if !next, realDetailCurPTS == frame.pts,
+           let t = realDetailCurTexture, t.width == dw, t.height == dh {
+            return t
+        }
+        var slot: MTLTexture? = upcoming ? upcomingDetailTexture
+            : next ? realDetailNextTexture : realDetailCurTexture
+        if slot == nil || slot!.width != dw || slot!.height != dh {
+            slot = makeBGRAtexture(width: dw, height: dh)
+        }
+        guard let slot, let enc = cmd.makeComputeCommandEncoder()
+        else { return nil }
+        enc.setComputePipelineState(realDetailExtractPipeline)
+        enc.setTexture(upTex, index: 0)
+        enc.setTexture(slot, index: 1)
+        enc.dispatchThreads(MTLSize(width: dw, height: dh, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        realDetailExtractCount += 1
+        if upcoming {
+            upcomingDetailTexture = slot; upcomingDetailPTS = frame.pts
+        } else if next { realDetailNextTexture = slot; realDetailNextPTS = frame.pts }
+        else { realDetailCurTexture = slot; realDetailCurPTS = frame.pts }
+        return slot
+    }
+    // Legacy materialised apply (extract + 4K apply into out):
+    // fallback when the detail-fused post pipeline is unavailable.
+    // strength/clamp/smoothing are per scaler mode (caller).
+    func encodeGenDetail(cmd: MTLCommandBuffer, genBase: MTLTexture,
+                         upCur: MTLTexture, upNext: MTLTexture,
+                         alpha: Float, out: MTLTexture,
+                         strength: Float = 0.40, clampAmt: Float = 0.05,
+                         smooth: Bool = false,
+                         curPTS: Double = -1,
+                         nextPTS: Double = -1) -> Bool {
+        guard let genDetailApplyPipeline,
+              genBase.pixelFormat == .bgra8Unorm,
+              out.pixelFormat == .bgra8Unorm else { return false }
+        let dw = max(1, out.width / 2), dh = max(1, out.height / 2)
+        ensureBGRAtexture(&genDetailWarpTexture, width: dw, height: dh)
+        guard let detailTex = genDetailWarpTexture,
+              encodeGenDetailExtract(cmd: cmd, upCur: upCur,
+                                     upNext: upNext, alpha: alpha,
+                                     detailTex: detailTex,
+                                     strength: strength,
+                                     clampAmt: clampAmt, smooth: smooth,
+                                     curPTS: curPTS, nextPTS: nextPTS),
+              let enc = cmd.makeComputeCommandEncoder() else { return false }
+        struct GenDetailUniforms { var alpha: Float; var strength: Float
+                                   var clampAmt: Float; var smoothKeep: Float }
+        var u = GenDetailUniforms(alpha: alpha, strength: strength,
+                                  clampAmt: clampAmt, smoothKeep: 0)
+        enc.setComputePipelineState(genDetailApplyPipeline)
+        enc.setTexture(genBase, index: 0); enc.setTexture(detailTex, index: 1)
+        enc.setTexture(out, index: 2)
+        enc.setBytes(&u, length: MemoryLayout<GenDetailUniforms>.size, index: 0)
+        enc.dispatchThreads(MTLSize(width: out.width, height: out.height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        return true
+    }
+    // Stabilise one real VT-SR frame: raw (output-sized) -> slot
+    // with raw NE detail replaced by 50% EMA detail (see state
+    // comment). The EMA advances ONLY on the contiguous next
+    // presentation PTS: scene cut (cut registry -- covers upcoming
+    // precompute and Smooth Off, where pairCut does not exist yet),
+    // PTS gap (>1.65 intervals, was >0.25s: a 5-frame gap at 24fps
+    // blended stale detail), seek/generation/size change reset it;
+    // an out-of-order encode (upcoming racing ahead of cur/next,
+    // re-encode) is stabilised without advancing the EMA or moving
+    // lastPTS backwards, so the presented sequence never jumps.
+    // applyScale 0.5 = stabilised; 0 = Detail0 test (base only).
+    func encodeVTSRDetailStabilize(cmd: MTLCommandBuffer,
+                                   raw: MTLTexture, slot: MTLTexture,
+                                   frame: VideoFrame,
+                                   detailReset: Bool,
+                                   applyScale: Float = 0.5) -> Bool {
+        guard let vtSRDetailExtractPipeline, let vtSRDetailApplyPipeline,
+              raw.pixelFormat == .bgra8Unorm,
+              slot.pixelFormat == .bgra8Unorm,
+              raw.width == slot.width, raw.height == slot.height
+        else { return false }
+        let dw = max(1, slot.width / 2), dh = max(1, slot.height / 2)
+        let prevDimsOK = vtSRDetailPrevTexture?.width == dw
+            && vtSRDetailPrevTexture?.height == dh
+        ensureBGRAtexture(&vtSRDetailDTexture, width: dw, height: dh)
+        ensureBGRAtexture(&vtSRDetailSTexture, width: dw, height: dh)
+        ensureBGRAtexture(&vtSRDetailPrevTexture, width: dw, height: dh)
+        guard let dTex = vtSRDetailDTexture,
+              let sTex = vtSRDetailSTexture,
+              let prevTex = vtSRDetailPrevTexture,
+              let enc = cmd.makeComputeCommandEncoder() else { return false }
+        let cut = isCutBefore(frame)
+        vtSRLock.lock(); let srInterval = vtSRFrameInterval
+        vtSRLock.unlock()
+        let interval = srInterval > 0 ? srInterval : sourceFrameInterval
+        let sameGen = frame.generation == vtSRDetailGeneration
+        let delta = frame.pts - vtSRDetailLastPTS
+        let outOfOrder = vtSRDetailValid && sameGen && delta <= 0.001
+        let gap = vtSRDetailValid && sameGen && delta > 0.001
+            && ((interval > 0 && delta > 1.65 * interval)
+                || delta > 0.25)
+        let reset = detailReset || cut || !vtSRDetailValid
+            || !prevDimsOK || !sameGen || delta <= 0.001 || gap
+        // Deliberate restarts (detailReset re-encode, first post-cut
+        // frame) may move lastPTS backwards; any other out-of-order
+        // encode must not touch the EMA sequence.
+        let blocked = outOfOrder && !detailReset && !cut && prevDimsOK
+        let smoothKeep: Float = (reset || blocked) ? 0 : 0.55
+        struct GenDetailUniforms { var alpha: Float; var strength: Float
+                                   var clampAmt: Float; var smoothKeep: Float }
+        var u = GenDetailUniforms(alpha: 0, strength: 1,
+                                  clampAmt: 0.10, smoothKeep: smoothKeep)
+        enc.setComputePipelineState(vtSRDetailExtractPipeline)
+        enc.setTexture(raw, index: 0)
+        enc.setTexture(dTex, index: 1)
+        enc.setTexture(sTex, index: 2)
+        enc.setTexture(prevTex, index: 3)
+        enc.setBytes(&u, length: MemoryLayout<GenDetailUniforms>.size, index: 0)
+        enc.dispatchThreads(MTLSize(width: dw, height: dh, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.setComputePipelineState(vtSRDetailApplyPipeline)
+        enc.setTexture(raw, index: 0)
+        enc.setTexture(dTex, index: 1)
+        enc.setTexture(sTex, index: 2)
+        enc.setTexture(slot, index: 3)
+        var applyScaleVar = applyScale
+        enc.setBytes(&applyScaleVar,
+                     length: MemoryLayout<Float>.size, index: 0)
+        enc.dispatchThreads(MTLSize(width: slot.width, height: slot.height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        if blocked {
+            // Scratch EMA output discarded; history + lastPTS stay
+            // on the presented sequence (no swap).
+            vtSRDetailEMAOrderCount += 1
+        } else {
+            // Just-written EMA detail becomes the history; the old
+            // history texture is the next frame's scratch.
+            swap(&vtSRDetailSTexture, &vtSRDetailPrevTexture)
+            vtSRDetailValid = true
+            vtSRDetailLastPTS = frame.pts
+            vtSRDetailGeneration = frame.generation
+            if reset {
+                vtSRDetailEMAResetCount += 1
+                if cut { vtSRDetailEMACutCount += 1 }
+                if gap { vtSRDetailEMAGapCount += 1 }
+            } else {
+                vtSRDetailEMAOrderedCount += 1
+            }
+        }
+        if applyScale == 0 { vtSRDetail0Count += 1 }
+        else { vtSRRealDetailCount += 1 }
+        if smoothKeep > 0 { vtSRRealDetailEMACount += 1 }
+        return true
+    }
+
+    // Bicubic smoothing, one home for real + generated: soften
+    // `input` (output-sized bgra8) into the ping-pong scratch
+    // and return it; the caller stores the returned texture in
+    // place of `input` (cache slot / gen slot), and `input`
+    // becomes the next scratch, so cached textures stay distinct
+    // and a cached slot is never softened twice. Runs once per
+    // real-frame encode / gen-slot build, never per vsync.
+    // Fallback (pipeline/texture unavailable) returns `input`
+    // unsoftened and counts it -- Stats/Log say so plainly.
+    // Off = zero cost, verified at every call site: all five
+    // callers gate on bicubicSmoothingEnabled before calling
+    // (real VT-SR slot, VT-SR fallback slot, gen Spatial base,
+    // gen bilinear-fallback count, gen materialised slot), so
+    // Off encodes no passes, allocates no scratch, and the
+    // real/gen/pass counters stay flat -- Log proves it. The
+    // only Off cost is pipeline compile once at startup and
+    // the cache-key label string. Default is Off.
+    func encodeBicubicSmoothing(cmd: MTLCommandBuffer,
+                                input: MTLTexture,
+                                gen: Bool) -> MTLTexture {
+        guard bicubicSmoothingEnabled,
+              let bicubicDownPipeline, let bicubicUpPipeline,
+              input.pixelFormat == .bgra8Unorm,
+              input.width >= 4, input.height >= 4 else {
+            bicubicFallbackCount += 1
+            return input
+        }
+        let w = input.width, h = input.height
+        let hw = max(1, w / 2), hh = max(1, h / 2)
+        ensureBGRAtexture(&bicubicHalfTexture, width: hw, height: hh)
+        if bicubicOutTexture === input {
+            bicubicOutTexture = nil // rotation guard: never in-place
+        }
+        ensureBGRAtexture(&bicubicOutTexture, width: w, height: h)
+        guard let halfTex = bicubicHalfTexture,
+              let outTex = bicubicOutTexture,
+              outTex !== input,
+              let enc = cmd.makeComputeCommandEncoder() else {
+            bicubicFallbackCount += 1
+            return input
+        }
+        // Two sequential dispatches in one encoder (fused
+        // up+blend; was down + up-H wide + up-V blend).
+        enc.setComputePipelineState(bicubicDownPipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(halfTex, index: 1)
+        enc.dispatchThreads(MTLSize(width: hw, height: hh, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.setComputePipelineState(bicubicUpPipeline)
+        enc.setTexture(halfTex, index: 0)
+        enc.setTexture(input, index: 1)
+        enc.setTexture(outTex, index: 2)
+        var blend = Self.bicubicSmoothingBlend
+        enc.setBytes(&blend, length: MemoryLayout<Float>.size, index: 0)
+        // Up+blend kernel writes a 2x2 block per thread.
+        enc.dispatchThreads(MTLSize(width: (w + 1) / 2,
+                                    height: (h + 1) / 2, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        bicubicOutTexture = input // ping-pong: caller stores outTex
+        bicubicPassCount += 2
+        if gen { bicubicGenCount += 1 } else { bicubicRealCount += 1 }
+        return outTex
+    }
+
     // Graph-path warp+post fusion: output-space warp (flow/alpha/
     // occlusion, identical math to interpOut) computed into an 18x18
     // threadgroup tile, then the full post chain (deband/sharpen/
@@ -3828,7 +6494,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             float sharpenAmt; float debandAmt; float sigmoidAmt;
             float grainAmt; float ditherAmt; float seed; float edrMode;
             float expandPeak; float blurAlpha; float pad;
-            float alpha; int useFlow; float scaleX; float scaleY; };
+            float alpha; int useFlow; float scaleX; float scaleY;
+            int pad2; };
+        // writeAccum variant also writes the half-res motion-blur
+        // accumulation (2x2 average of the final colour, from the
+        // tile) so blurAccum needs no separate pass reading the 4K
+        // rgba16 drawable back (was 2.61ms of the 11.91ms heavy
+        // anime frame, 2026-12-28). Identical math to accumUpdate.
+        constant bool writeAccum [[function_constant(0)]];
+        // genDetailInput variant: tile texel = gen base + bilinear
+        // half-res detail, sampled in the post tile. The base is
+        // now the cached OUTPUT-sized Spatial upscale of the gen
+        // slot, so the sampler reads it 1:1 at texel centres --
+        // exactly how post reads a real scaler-output frame
+        // (2026-12-28 root fix; the old native-res bilinear base
+        // mismatched real scaler output in every mode). A native
+        // base here means the labelled bilinear fallback only.
+        constant bool genDetailInput [[function_constant(1)]];
+        constexpr sampler blurSampler(coord::normalized,
+                                      filter::linear,
+                                      address::clamp_to_edge);
+        // bgra8 detail neutral is exactly 128/255 (0.5 bias read
+        // back as +0.5 code of fake detail; see genDetailHalf).
+        constant float DETAIL_NEUTRAL = 128.0 / 255.0;
         static float4 sampleBilinearWP(texture2d<float, access::read> tex, float2 pos) {
             float2 maxPos = float2(tex.get_width() - 1, tex.get_height() - 1);
             pos = clamp(pos, float2(0.0), maxPos);
@@ -3875,104 +6563,205 @@ final class Renderer: NSObject, MTKViewDelegate {
                              texture2d<float, access::read> nextTex [[texture(1)]],
                              texture2d<float, access::read> flowTex [[texture(2)]],
                              texture2d<float, access::write> outTex [[texture(3)]],
-                             texture2d<float, access::read> blurPrev [[texture(4)]],
+                             texture2d<float, access::sample> blurPrev [[texture(4)]],
+                             texture2d<float, access::write> accumTex [[texture(5)]],
+                             texture2d<float, access::sample> genBaseTex [[texture(6)]],
+                             texture2d<float, access::sample> detailTex [[texture(7)]],
+                             texture2d<float, access::sample> detailNextTex [[texture(8)]],
                              constant WarpPostUniforms &u [[buffer(0)]],
                              uint2 groupPos [[threadgroup_position_in_grid]],
                              uint2 localPos [[thread_position_in_threadgroup]]) {
-            threadgroup float4 tile[18 * 18];
+            // Half tile (was float4): post chain is half anyway,
+            // bgra8/blend inputs are exact in half; half the
+            // threadgroup memory, better occupancy (plain post
+            // already uses a half tile).
+            threadgroup half4 tile[18 * 18];
             int2 tileOrigin = int2(groupPos) * 16 - 1;
             uint tid = localPos.y * 16 + localPos.x;
-            int2 maxCoord = int2(prevTex.get_width() - 1, prevTex.get_height() - 1);
+            int2 maxCoord = max(u.outSize - 1, int2(0));
             for (uint i = tid; i < 18 * 18; i += 256) {
                 int2 coord = tileOrigin + int2(int(i % 18), int(i / 18));
                 uint2 g = uint2(clamp(coord, int2(0), maxCoord));
-                tile[i] = warpSample(prevTex, nextTex, flowTex, u, g);
+                if (genDetailInput) {
+                    float2 uv = (float2(g) + 0.5) / float2(max(u.outSize, int2(1)));
+                    // Output-sized Spatial base: read the exact texel
+                    // (post reads real scaler output 1:1 the same
+                    // way); bilinear sample only for the labelled
+                    // native-size fallback base.
+                    float3 base = (int(genBaseTex.get_width()) == u.outSize.x
+                                   && int(genBaseTex.get_height()) == u.outSize.y)
+                        ? genBaseTex.read(g).rgb
+                        : genBaseTex.sample(blurSampler, uv).rgb;
+                    float3 detail = float3(0.0);
+                    // pad > 0.5: detailTex/detailNextTex are the
+                    // cached REAL-frame details; blend at the exact
+                    // slot alpha, then strength (scaleX) / clamp
+                    // (scaleY) -- both unused in the gen variant.
+                    // Detail0 test passes strength 0: base only.
+                    // pad == 0: legacy per-slot detail, already
+                    // strength/clamp/EMA applied at extract time.
+                    if (u.pad > 0.5) {
+                        // Detail0 (strength 0): skip both detail
+                        // samples entirely -- they were dummy
+                        // 4K base reads multiplied by zero.
+                        if (u.scaleX != 0.0) {
+                            float3 detailCur = detailTex.sample(blurSampler, uv).rgb - DETAIL_NEUTRAL;
+                            float3 detailNext = detailNextTex.sample(blurSampler, uv).rgb - DETAIL_NEUTRAL;
+                            detail = clamp(mix(detailCur, detailNext, u.alpha) * u.scaleX,
+                                           float3(-u.scaleY), float3(u.scaleY));
+                        }
+                    } else {
+                        detail = detailTex.sample(blurSampler, uv).rgb - DETAIL_NEUTRAL;
+                    }
+                    tile[i] = half4(float4(clamp(base + detail, float3(0.0), float3(1.0)), 1.0));
+                } else {
+                    tile[i] = half4(warpSample(prevTex, nextTex, flowTex, u, g));
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint2 gid = groupPos * 16 + localPos;
-            if (int(gid.x) >= u.outSize.x || int(gid.y) >= u.outSize.y) return;
+            bool inBounds = int(gid.x) < u.outSize.x && int(gid.y) < u.outSize.y;
             uint cx = localPos.x + 1, cy = localPos.y + 1;
-            float4 c = tile[cy * 18 + cx];
+            half4 c = tile[cy * 18 + cx];
             bool edrLinear = u.edrMode > 1.5;
-            float3 rgb = c.rgb;
+            // Post chain in half (input bgra8, output rgba16): same
+            // thresholds/formulas, half ALU rate on Apple GPUs.
+            half3 rgb = half3(c.rgb);
             if (u.debandAmt > 0.001 || u.sharpenAmt > 0.001) {
-                float4 avg = (tile[cy * 18 + cx + 1] + tile[cy * 18 + cx - 1]
-                            + tile[(cy + 1) * 18 + cx] + tile[(cy - 1) * 18 + cx]) * 0.25;
-                float edge = edrLinear
-                    ? length(sqrt(max(c.rgb, 0.0)) - sqrt(max(avg.rgb, 0.0)))
-                    : length(c.rgb - avg.rgb);
-                float3 debanded = u.debandAmt > 0.001
-                    ? mix(c.rgb, mix(avg.rgb, c.rgb, smoothstep(0.0, 0.03, edge)), u.debandAmt)
-                    : c.rgb;
-                float sharpAmt = u.sharpenAmt * (1.0 - smoothstep(0.05, 0.25, edge));
-                rgb = debanded + (debanded - avg.rgb) * sharpAmt;
+                half3 avg = (tile[cy * 18 + cx + 1].rgb + tile[cy * 18 + cx - 1].rgb
+                           + tile[(cy + 1) * 18 + cx].rgb + tile[(cy - 1) * 18 + cx].rgb) * 0.25h;
+                half edge = edrLinear
+                    ? length(sqrt(max(rgb, half3(0.0h))) - sqrt(max(avg, half3(0.0h))))
+                    : length(rgb - avg);
+                half3 debanded = u.debandAmt > 0.001
+                    ? mix(rgb, mix(avg, rgb, smoothstep(0.0h, 0.03h, edge)), half(u.debandAmt))
+                    : rgb;
+                half sharpAmt = half(u.sharpenAmt) * (1.0h - smoothstep(0.05h, 0.25h, edge));
+                rgb = debanded + (debanded - avg) * sharpAmt;
             }
             if (u.sigmoidAmt > 0.001) {
-                float3 cl = clamp(rgb, 0.0, 1.0);
-                float3 sig = cl * cl * (3.0 - 2.0 * cl);
-                float3 amt = u.sigmoidAmt * (1.0 - smoothstep(0.9, 1.1, rgb));
+                half3 cl = clamp(rgb, half3(0.0h), half3(1.0h));
+                half3 sig = cl * cl * (3.0h - 2.0h * cl);
+                half3 amt = half(u.sigmoidAmt) * (1.0h - smoothstep(half3(0.9h), half3(1.1h), rgb));
                 rgb = mix(rgb, sig, amt);
             }
-            float3 out = rgb;
+            half3 out = rgb;
             if (!edrLinear && u.ditherAmt > 0.001) {
                 uint h = gid.x * 374761393u + gid.y * 668265263u;
                 h = (h ^ (h >> 13)) * 1274126177u;
-                out += (float(h >> 8) * (1.0 / 16777216.0) - 0.5) / 255.0 * u.ditherAmt;
+                out += half((float(h >> 8) * (1.0 / 16777216.0) - 0.5) / 255.0 * u.ditherAmt);
             }
             if (u.grainAmt > 0.0001) {
                 uint h = gid.x * 374761393u + gid.y * 668265263u
                        + uint(u.seed) * 2246822519u;
                 h = (h ^ (h >> 13)) * 1274126177u;
                 float gScale = edrLinear
-                    ? clamp(2.0 * sqrt(max(dot(out, float3(0.2126, 0.7152, 0.0722)), 0.0)), 0.15, 2.0)
+                    ? clamp(2.0 * sqrt(max(dot(float3(out), float3(0.2126, 0.7152, 0.0722)), 0.0)), 0.15, 2.0)
                     : 1.0;
-                out += (float(h >> 8) * (1.0 / 16777216.0) - 0.5) * 2.0 * u.grainAmt * gScale;
+                out += half((float(h >> 8) * (1.0 / 16777216.0) - 0.5) * 2.0 * u.grainAmt * gScale);
             }
             if (u.edrMode > 0.5 && !edrLinear) {
-                out = pow(max(out, 0.0), float3(2.2));
+                out = exp2(log2(max(out, half3(0.0001h))) * 2.2h); // gamma->linear, SFU exp2/log2 (was pow)
                 if (u.expandPeak > 1.01) {
-                    float y = dot(out, float3(0.2126, 0.7152, 0.0722));
-                    float t = smoothstep(0.45, 1.0, y);
-                    float mx = max(out.r, max(out.g, out.b));
-                    float mn = min(out.r, min(out.g, out.b));
-                    float sat = mx > 0.001 ? (mx - mn) / mx : 0.0;
-                    float satGuard = 1.0 - 0.5 * smoothstep(0.5, 0.9, sat);
-                    float gain = 1.0 + (u.expandPeak - 1.0) * t * t * satGuard;
+                    half y = dot(out, half3(0.2126h, 0.7152h, 0.0722h));
+                    half t = smoothstep(0.45h, 1.0h, y);
+                    half mx = max(out.r, max(out.g, out.b));
+                    half mn = min(out.r, min(out.g, out.b));
+                    half sat = mx > 0.001h ? (mx - mn) / mx : half(0.0h);
+                    half satGuard = 1.0h - 0.5h * smoothstep(0.5h, 0.9h, sat);
+                    half gain = 1.0h + (half(u.expandPeak) - 1.0h) * t * t * satGuard;
                     out *= gain;
-                    float cap = u.expandPeak;
-                    float omx = max(out.r, max(out.g, out.b));
+                    half cap = half(u.expandPeak);
+                    half omx = max(out.r, max(out.g, out.b));
                     if (omx > cap) {
-                        float over = omx / cap;
-                        out *= (1.0 + (over - 1.0) * 0.25) / over;
+                        half over = omx / cap;
+                        out *= (1.0h + (over - 1.0h) * 0.25h) / over;
                     }
                 }
             }
             if (u.blurAlpha > 0.001) {
+                // Hardware bilinear (was manual 4-read per 4K texel).
                 float2 hp = (float2(gid) + 0.5)
                     * float2(blurPrev.get_width(), blurPrev.get_height())
                     / float2(max(u.outSize, int2(1))) - 0.5;
-                out = mix(out, sampleBilinearWP(blurPrev, hp).rgb, u.blurAlpha);
+                float3 prev = blurPrev.sample(blurSampler,
+                    (hp + 0.5) / float2(blurPrev.get_width(),
+                                        blurPrev.get_height())).rgb;
+                out = mix(out, half3(prev), half(u.blurAlpha));
             }
             uint2 dst = uint2(int2(gid) + u.offset);
-            if (dst.x < outTex.get_width() && dst.y < outTex.get_height())
-                outTex.write(float4(out, 1.0), dst);
+            if (inBounds && dst.x < outTex.get_width() && dst.y < outTex.get_height())
+                outTex.write(float4(float3(out), 1.0), dst);
+            if (writeAccum) {
+                // Barrier before tile reuse: neighbours may still be
+                // reading this texel as their sharpen halo.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                tile[cy * 18 + cx] = half4(out, 1.0h);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                // 2x2 blocks never cross a 16-wide tile (even origin).
+                if ((localPos.x & 1u) == 0u && (localPos.y & 1u) == 0u && inBounds) {
+                    float3 sum = float3(tile[cy * 18 + cx].rgb);
+                    float count = 1.0;
+                    if (int(gid.x) + 1 < u.outSize.x) {
+                        sum += float3(tile[cy * 18 + cx + 1].rgb); count += 1.0;
+                    }
+                    if (int(gid.y) + 1 < u.outSize.y) {
+                        sum += float3(tile[(cy + 1) * 18 + cx].rgb); count += 1.0;
+                        if (int(gid.x) + 1 < u.outSize.x) {
+                            sum += float3(tile[(cy + 1) * 18 + cx + 1].rgb); count += 1.0;
+                        }
+                    }
+                    uint2 ag = gid / 2;
+                    if (ag.x < accumTex.get_width() && ag.y < accumTex.get_height())
+                        accumTex.write(float4(sum / count, 1.0), ag);
+                }
+            }
         }
         """
-        if let lib = try? device.makeLibrary(source: src, options: nil),
-           let fn = lib.makeFunction(name: "postWarp") {
-            warpPostPipeline = try? device.makeComputePipelineState(function: fn)
+        if let lib = try? device.makeLibrary(source: src, options: nil) {
+            for accum in [false, true] {
+                for genDetail in [false, true] {
+                    let fc = MTLFunctionConstantValues()
+                    var accumFlag = accum
+                    var genFlag = genDetail
+                    fc.setConstantValue(&accumFlag, type: .bool, index: 0)
+                    fc.setConstantValue(&genFlag, type: .bool, index: 1)
+                    if let fn = try? lib.makeFunction(name: "postWarp",
+                                                      constantValues: fc),
+                       let pipe = try? device.makeComputePipelineState(function: fn) {
+                        switch (accum, genDetail) {
+                        case (false, false): warpPostPipeline = pipe
+                        case (true, false): warpPostAccumPipeline = pipe
+                        case (false, true): genDetailPostPipeline = pipe
+                        case (true, true): genDetailPostAccumPipeline = pipe
+                        }
+                    }
+                }
+            }
+        }
+        if genDetailPostPipeline == nil {
+            print("RyuMetal gen detail post pipeline unavailable; detail apply pass fallback")
+            fflush(stdout)
         }
         if warpPostPipeline == nil {
             print("RyuMetal warp+post fused pipeline unavailable; graph uses warpTexture pass")
             fflush(stdout)
         }
+        if warpPostAccumPipeline == nil {
+            print("RyuMetal warp+post+accum pipeline unavailable; blurAccum stays separate")
+            fflush(stdout)
+        }
     }
-    func makeBGRAtexture(width: Int, height: Int) -> MTLTexture? {
-        makeTexture(format: .bgra8Unorm, width: width, height: height)
+    func makeBGRAtexture(width: Int, height: Int,
+                         mipmapped: Bool = false) -> MTLTexture? {
+        makeTexture(format: .bgra8Unorm, width: width, height: height,
+                    mipmapped: mipmapped)
     }
-    func makeTexture(format: MTLPixelFormat, width: Int, height: Int) -> MTLTexture? {
+    func makeTexture(format: MTLPixelFormat, width: Int, height: Int,
+                     mipmapped: Bool = false) -> MTLTexture? {
         let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false)
+            pixelFormat: format, width: width, height: height,
+            mipmapped: mipmapped)
         d.usage = [.shaderRead, .shaderWrite]
         d.storageMode = .private
         return device.makeTexture(descriptor: d)
@@ -3993,25 +6782,54 @@ final class Renderer: NSObject, MTKViewDelegate {
     // or return the base texture untouched for other profiles. Slots swap
     // when the next frame becomes current, so each PTS is done once.
     func chromaCached(cmd: MTLCommandBuffer, frame: VideoFrame, base: MTLTexture,
-                      amt: Float, next: Bool) -> MTLTexture? {
+                      amt: Float, next: Bool,
+                      upcoming: Bool = false) -> MTLTexture? {
         if amt <= 0 { return base }
-        guard let chromaPipeline else { return nil }
+        // Cache hits first: fused planar+chroma may have
+        // populated the slot even if the standalone chroma
+        // pipeline is unavailable.
+        // Adopt off-present precomputed chroma for this frame.
+        if !upcoming, upcomingValid(frame), upcomingChromaPTS == frame.pts,
+           upcomingChromaAmt == amt,
+           let t = upcomingChromaTexture,
+           t.width == base.width, t.height == base.height {
+            if next {
+                upcomingChromaTexture = chromaNextTexture
+                chromaNextTexture = t; chromaNextPTS = frame.pts
+            } else {
+                upcomingChromaTexture = chromaCurTexture
+                chromaCurTexture = t; chromaCurPTS = frame.pts
+            }
+            upcomingChromaPTS = -1; upcomingChromaAmt = -1
+            chromaCacheHitCount += 1
+            return t
+        }
         // Cross-slot hit: frame was prepared as next, now current (or v.v.)
         if next, chromaCurPTS == frame.pts, let t = chromaCurTexture {
             swap(&chromaCurTexture, &chromaNextTexture)
             swap(&chromaCurPTS, &chromaNextPTS)
+            chromaCacheHitCount += 1
             return t
         }
         if !next, chromaNextPTS == frame.pts, let t = chromaNextTexture {
             swap(&chromaCurTexture, &chromaNextTexture)
             swap(&chromaCurPTS, &chromaNextPTS)
+            chromaCacheHitCount += 1
             return t
         }
         if next, chromaNextPTS == frame.pts, let t = chromaNextTexture,
-           t.width == base.width, t.height == base.height { return t }
+           t.width == base.width, t.height == base.height {
+            chromaCacheHitCount += 1
+            return t
+        }
         if !next, chromaCurPTS == frame.pts, let t = chromaCurTexture,
-           t.width == base.width, t.height == base.height { return t }
-        var slot: MTLTexture? = next ? chromaNextTexture : chromaCurTexture
+           t.width == base.width, t.height == base.height {
+            chromaCacheHitCount += 1
+            return t
+        }
+        guard let chromaPipeline else { return nil }
+        var slot: MTLTexture? = upcoming ? upcomingChromaTexture
+            : next ? chromaNextTexture : chromaCurTexture
         if slot == nil || slot!.width != base.width || slot!.height != base.height {
             slot = makeBGRAtexture(width: base.width, height: base.height)
         }
@@ -4021,10 +6839,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(base, index: 0)
         enc.setTexture(slot, index: 1)
         enc.setBytes(&a, length: MemoryLayout<Float>.size, index: 0)
-        enc.dispatchThreads(MTLSize(width: base.width, height: base.height, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.dispatchThreadgroups(
+            MTLSize(width: (base.width + 15) / 16,
+                    height: (base.height + 15) / 16, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.endEncoding()
-        if next { chromaNextTexture = slot; chromaNextPTS = frame.pts }
+        chromaEncodeCount += 1
+        chromaTileEncodeCount += 1
+        if upcoming {
+            upcomingChromaTexture = slot
+            upcomingChromaPTS = frame.pts; upcomingChromaAmt = amt
+        } else if next { chromaNextTexture = slot; chromaNextPTS = frame.pts }
         else { chromaCurTexture = slot; chromaCurPTS = frame.pts }
         return slot
     }
@@ -4034,23 +6859,66 @@ final class Renderer: NSObject, MTKViewDelegate {
     // with real frames only, which is also what Temporal expects —
     // interpolated frames polluted its history before.
     func upscaledCached(cmd: MTLCommandBuffer, frame: VideoFrame, input: MTLTexture,
-                        outW: Int, outH: Int, next: Bool) -> MTLTexture? {
+                        outW: Int, outH: Int, next: Bool,
+                        detailReset: Bool = false,
+                        upcoming: Bool = false) -> MTLTexture? {
+        // Adopt off-present precomputed upscale (Temporal encode
+        // moved to the previous pair's last slot; key must match
+        // the current cache identity or it is discarded and the
+        // scaler node encodes normally, with Temporal reset set
+        // by the mode/size change that changed the key).
+        if !upcoming, upcomingValid(frame), upcomingUpscaledPTS == frame.pts,
+           upcomingUpscaledKey == upscaledCacheKey,
+           let t = upcomingUpscaledTexture,
+           t.width == outW, t.height == outH {
+            if next {
+                upcomingUpscaledTexture = upscaledNextTexture
+                upscaledNextTexture = t; upscaledNextPTS = frame.pts
+                upscaledNextStabilized = upcomingUpscaledStabilized
+            } else {
+                upcomingUpscaledTexture = upscaledCurTexture
+                upscaledCurTexture = t; upscaledCurPTS = frame.pts
+                upscaledCurStabilized = upcomingUpscaledStabilized
+            }
+            upcomingUpscaledPTS = -1; upcomingUpscaledKey = ""
+            upcomingUpscaledStabilized = false
+            upscaledCacheHitCount += 1
+            upcomingTemporalHitCount += 1
+            return t
+        }
         if next, upscaledCurPTS == frame.pts, let t = upscaledCurTexture {
             swap(&upscaledCurTexture, &upscaledNextTexture)
             swap(&upscaledCurPTS, &upscaledNextPTS)
+            swap(&upscaledCurStabilized, &upscaledNextStabilized)
+            upscaledCacheHitCount += 1
             return t
         }
         if !next, upscaledNextPTS == frame.pts, let t = upscaledNextTexture {
             swap(&upscaledCurTexture, &upscaledNextTexture)
             swap(&upscaledCurPTS, &upscaledNextPTS)
+            swap(&upscaledCurStabilized, &upscaledNextStabilized)
+            upscaledCacheHitCount += 1
             return t
         }
         if next, upscaledNextPTS == frame.pts, let t = upscaledNextTexture,
-           t.width == outW, t.height == outH { return t }
+           t.width == outW, t.height == outH {
+            upscaledCacheHitCount += 1
+            return t
+        }
         if !next, upscaledCurPTS == frame.pts, let t = upscaledCurTexture,
-           t.width == outW, t.height == outH { return t }
-        var slot: MTLTexture? = next ? upscaledNextTexture : upscaledCurTexture
-        if slot == nil || slot!.width != outW || slot!.height != outH {
+           t.width == outW, t.height == outH {
+            upscaledCacheHitCount += 1
+            return t
+        }
+        var slot: MTLTexture? = upcoming ? upcomingUpscaledTexture
+            : next ? upscaledNextTexture : upscaledCurTexture
+        // Plain (non-mipmapped) slots: mipmapped output raised
+        // scaler/warp ms in the 2026-12-28 log; detail now comes
+        // from cached real-frame detail, no mip chain needed.
+        // Recreate if a mipmapped slot survives from an old build
+        // in the same session (mode/size change paths).
+        if slot == nil || slot!.width != outW || slot!.height != outH
+            || slot!.mipmapLevelCount > 1 {
             slot = makeBGRAtexture(width: outW, height: outH)
         }
         guard let slot else { return nil }
@@ -4061,14 +6929,94 @@ final class Renderer: NSObject, MTKViewDelegate {
             // Temporal encode below. Miss with nothing held nearby:
             // return nil so the caller falls back this draw instead
             // of stalling on the Neural Engine.
-            let (buffer, hardFailed, _) = vtSRBuffer(frame: frame,
+            let (buffer, hardFailed, held) = vtSRBuffer(frame: frame,
                                                   outW: outW, outH: outH)
             if let buffer {
+                // Real detail by strength step: Soft/Medium/Strong = EMA
+                // detail, Detail0 = detail zeroed (base only),
+                // Raw = raw straight into the slot (gen detail
+                // keeps the 25% + EMA treatment). Pipeline
+                // unavailable in Stabilised/Detail0: raw fallback,
+                // labelled in Stats.
+                // A held neighbour buffer is not this frame: showing
+                // it raw for one interval is the existing anti-
+                // alternation hold, but stabilising it would advance
+                // the detail EMA with the wrong frame's detail under
+                // this PTS. Held frames never advance the EMA.
+                let canStabilize = !held && vtSRDetailMode != .raw
+                    && vtSRDetailExtractPipeline != nil
+                    && vtSRDetailApplyPipeline != nil
+                if held && vtSRDetailMode.isStabilised {
+                    vtSRDetailEMAOrderCount += 1
+                }
+                var rawTarget = slot
+                if canStabilize {
+                    ensureBGRAtexture(&vtSRRawTexture,
+                                      width: outW, height: outH)
+                    rawTarget = vtSRRawTexture ?? slot
+                }
                 if encodeVTSR(cmd: cmd, buffer: buffer, frame: frame,
-                              slot: slot, outW: outW, outH: outH) {
-                    if next { upscaledNextTexture = slot; upscaledNextPTS = frame.pts }
-                    else { upscaledCurTexture = slot; upscaledCurPTS = frame.pts }
-                    return slot
+                              slot: rawTarget, outW: outW, outH: outH) {
+                    var stabilized = false
+                    if rawTarget !== slot {
+                        let applied = encodeVTSRDetailStabilize(
+                            cmd: cmd, raw: rawTarget, slot: slot,
+                            frame: frame, detailReset: detailReset,
+                            applyScale: vtSRDetailMode.strength)
+                        stabilized = applied
+                            && vtSRDetailMode.isStabilised
+                        if !applied {
+                            vtSRRealDetailFallbackCount += 1
+                            if let blit = cmd.makeBlitCommandEncoder() {
+                                blit.copy(from: rawTarget, to: slot)
+                                blit.endEncoding()
+                            }
+                        }
+                    } else if vtSRDetailMode == .raw {
+                        vtSRRawModeCount += 1
+                    } else {
+                        vtSRRealDetailFallbackCount += 1
+                    }
+                    // Scaler warmup: VT-SR session + detail EMA
+                    // have now fed this frame in order; present
+                    // Spatial until the history settles. The slot
+                    // is then not stabilised VT-SR, say so.
+                    if scalerWarmupHolding(frame) {
+                        noteScalerWarmupFeed(frame)
+                        if applyScalerWarmupHold(cmd: cmd,
+                                                 input: input,
+                                                 slot: slot) {
+                            stabilized = false
+                        }
+                    } else {
+                        noteScalerWarmupFeed(frame)
+                    }
+                    // Bicubic smoothing: same kernel/strength
+                    // as the generated-slot base, once per real
+                    // encode (stabilised/Raw/Detail0/held/
+                    // warmup slots alike), cached with the slot
+                    // so repeat draws never re-soften. Gen
+                    // detail extracts from this softened pair.
+                    let presented = bicubicSmoothingEnabled
+                        ? encodeBicubicSmoothing(cmd: cmd,
+                                                 input: slot,
+                                                 gen: false)
+                        : slot
+                    upscaledEncodeCount += 1
+                    needsTemporalReset = false
+                    if upcoming {
+                        upcomingUpscaledTexture = presented
+                        upcomingUpscaledPTS = frame.pts
+                        upcomingUpscaledKey = upscaledCacheKey
+                        upcomingUpscaledStabilized = stabilized
+                    } else if next {
+                        upscaledNextTexture = presented; upscaledNextPTS = frame.pts
+                        upscaledNextStabilized = stabilized
+                    } else {
+                        upscaledCurTexture = presented; upscaledCurPTS = frame.pts
+                        upscaledCurStabilized = stabilized
+                    }
+                    return presented
                 }
                 // Conversion failure: Temporal below, same draw.
             } else if !hardFailed {
@@ -4082,25 +7030,268 @@ final class Renderer: NSObject, MTKViewDelegate {
                                             (0.625,0.778),(0.375,0.222),(0.875,0.556),(0.0625,0.889)]
             let j = halton[scalerEncodeIndex % halton.count]
             scalerEncodeIndex += 1
+            // Ordered history gate: cut/gap reset before this frame;
+            // an out-of-order encode (not a deliberate detailReset
+            // restart) resets itself AND the next in-order frame, so
+            // its history never pollutes the presented sequence.
+            let tCut = isCutBefore(frame)
+            let tSameGen = frame.generation
+                == temporalLastEncodedGeneration
+            let tDelta = frame.pts - temporalLastEncodedPTS
+            if tCut, tSameGen, tDelta > 0.001 {
+                needsTemporalReset = true
+                temporalCutResetCount += 1
+            } else if tSameGen, tDelta > 0.001,
+                      sourceFrameInterval > 0,
+                      tDelta > 1.65 * sourceFrameInterval {
+                needsTemporalReset = true
+                temporalGapResetCount += 1
+            }
+            let tOutOfOrder = tSameGen && tDelta <= 0.001
+                && temporalLastEncodedPTS > -1e17 && !detailReset
             temporalScaler.colorTexture = input
             temporalScaler.depthTexture = depthTexture
             temporalScaler.motionTexture = motionTexture
             temporalScaler.outputTexture = slot
             temporalScaler.jitterOffsetX = j.0 - 0.5
             temporalScaler.jitterOffsetY = j.1 - 0.5
-            temporalScaler.reset = needsTemporalReset
-            needsTemporalReset = false
+            temporalScaler.reset = needsTemporalReset || tOutOfOrder
+            needsTemporalReset = tOutOfOrder
+            if tOutOfOrder {
+                temporalOrderCount += 1
+            } else {
+                temporalLastEncodedPTS = frame.pts
+                temporalLastEncodedGeneration = frame.generation
+            }
             temporalScaler.encode(commandBuffer: cmd)
+            temporalEncodeCount += 1
+            // Scaler warmup: Temporal history has now fed this
+            // frame (reset/jitter restarted centrally); present
+            // Spatial over the slot until history settles, in
+            // every Smooth mode -- Blend/Off present real frames
+            // too, and those were the flickering outputs.
+            if scalerWarmupHolding(frame) {
+                noteScalerWarmupFeed(frame)
+                _ = applyScalerWarmupHold(cmd: cmd, input: input,
+                                          slot: slot)
+            } else {
+                noteScalerWarmupFeed(frame)
+            }
         } else if let scaler {
             scaler.colorTexture = input
             scaler.outputTexture = slot
             scaler.encode(commandBuffer: cmd)
+            spatialRealEncodeCount += 1
+            // Spatial mode: presentation is already the
+            // deterministic hold; count the feed the same way.
+            if scalerWarmupHolding(frame) {
+                scalerWarmupHeldCount += 1
+            }
+            noteScalerWarmupFeed(frame)
         } else {
             return nil
         }
-        if next { upscaledNextTexture = slot; upscaledNextPTS = frame.pts }
-        else { upscaledCurTexture = slot; upscaledCurPTS = frame.pts }
-        return slot
+        // VT-SR mode Temporal/Spatial fallback slot: bicubic
+        // smoothing still applies, matching the generated base
+        // (a fallback frame must not alternate sharpness).
+        let presented = (effectiveScalerMode == .vtsr
+                         && bicubicSmoothingEnabled)
+            ? encodeBicubicSmoothing(cmd: cmd, input: slot, gen: false)
+            : slot
+        upscaledEncodeCount += 1
+        if upcoming {
+            upcomingUpscaledTexture = presented
+            upcomingUpscaledPTS = frame.pts
+            upcomingUpscaledKey = upscaledCacheKey
+            upcomingUpscaledStabilized = false
+        } else if next {
+            upscaledNextTexture = presented; upscaledNextPTS = frame.pts
+            upscaledNextStabilized = false
+        } else {
+            upscaledCurTexture = presented; upscaledCurPTS = frame.pts
+            upscaledCurStabilized = false
+        }
+        return presented
+    }
+
+    // Precompute the upcoming real frame's base + chroma + upscale
+    // (+ detail) off-present, for adoption when it becomes next/cur.
+    // Global across scaler modes (Temporal encode is the big stack,
+    // Spatial/VT-SR convert+stabilise stack the same way) and
+    // smooth modes (root Blend/Flow/VT/RIFE + Smooth Off cached
+    // path all consume upscaledCached). Encodes into the caller's
+    // spread command buffer (committed after the present buffer on
+    // the same queue): work runs in the idle gap before the next
+    // vsync, queue order guarantees adoption reads finished slots.
+    // Temporal history order is preserved: caller triggers only at
+    // the pair's last slot (or Smooth Off first draw), after cur/
+    // next already encoded, exactly one frame ahead, and never
+    // while a Temporal reset is pending (reset must land on the
+    // next presented frame, not the upcoming one).
+    func precomputeUpcomingUpscale(cmd: MTLCommandBuffer,
+                                   frame: VideoFrame,
+                                   outW: Int, outH: Int,
+                                   amt: Float) -> Bool {
+        guard !frame.isHDR, frame.width <= 2560,
+              upcomingUpscaledPTS != frame.pts
+        else { return false }
+        // Upcoming precompute must never feed scaler history out
+        // of order. A pending Temporal reset must land on the
+        // next presented frame, not the upcoming one -- VT-SR
+        // mode included (its hard-fail fallback encodes
+        // Temporal). Blocked, counted, frame encodes in
+        // presentation order on its own draw instead.
+        if upcomingGeneration != frame.generation
+            || upcomingIdentity != upcomingIdentityNow() {
+            clearUpcomingCaches()
+            upcomingGeneration = frame.generation
+            upcomingIdentity = upcomingIdentityNow()
+        }
+        // VT-SR success clears the pending reset; its Temporal
+        // fallback consumes it. Blocking VT-SR forever (reset only
+        // cleared by a Temporal encode that never runs) was the bug.
+        if effectiveScalerMode == .temporal, needsTemporalReset {
+            upcomingOrderBlockedCount += 1
+            return false
+        }
+        // Register the predecessor->upcoming cut before any stateful
+        // encode: pairCut only exists for cur/next, so without this
+        // the first post-cut frame was precomputed across the cut
+        // (session + EMA + Temporal history all polluted, then the
+        // cached slot was adopted and never re-encoded).
+        let predecessor = [nextFrameData, curFrame]
+            .compactMap { $0 }
+            .filter { $0.pts < frame.pts - 0.001
+                && $0.generation == frame.generation }
+            .max { $0.pts < $1.pts }
+        if let predecessor { noteCutChain([predecessor, frame]) }
+        // Upcoming precompute must never jump a stateful sequence:
+        // if the detail EMA / Temporal history has not reached the
+        // predecessor yet (or has already passed this frame), skip
+        // precompute and let the frame encode in presentation order
+        // on its own draw. Counted, so Stats proves it stays ~0.
+        if effectiveScalerMode == .vtsr, vtSRDetailMode != .raw,
+           vtSRDetailExtractPipeline != nil,
+           vtSRDetailApplyPipeline != nil {
+            let emaReady = vtSRDetailValid
+                && frame.generation == vtSRDetailGeneration
+                && frame.pts > vtSRDetailLastPTS + 0.001
+            if !emaReady && !isCutBefore(frame) {
+                vtSRDetailEMAOrderCount += 1
+                upcomingOrderBlockedCount += 1
+                return false
+            }
+        }
+        if effectiveScalerMode != .spatial,
+           temporalLastEncodedGeneration == frame.generation,
+           frame.pts <= temporalLastEncodedPTS + 0.001 {
+            temporalOrderCount += 1
+            upcomingOrderBlockedCount += 1
+            return false
+        }
+        // Temporal mode: upcoming must be the contiguous next
+        // feed after the last encoded frame. A gap here means
+        // cur/next have not fed yet (or were dropped): encoding
+        // upcoming first would jump history across the gap.
+        // Scene-cut first frames are exempt: the ordered gate
+        // resets history before them either way.
+        if effectiveScalerMode == .temporal,
+           temporalLastEncodedGeneration == frame.generation,
+           temporalLastEncodedPTS > -1e17,
+           sourceFrameInterval > 0,
+           frame.pts - temporalLastEncodedPTS
+               > 1.65 * sourceFrameInterval,
+           !isCutBefore(frame) {
+            temporalOrderCount += 1
+            upcomingOrderBlockedCount += 1
+            return false
+        }
+        // Base: VT-match quantize when applicable (definitive base;
+        // abort on match failure so adoption never mixes a raw-base
+        // upscale with matched gen endpoints), else raw convert.
+        let base: MTLTexture?
+        if frame.planarSDR, let pb = frame.pixelBuffer,
+           CVPixelBufferGetPlaneCount(pb) >= 2,
+           sdrPlanarPipeline != nil {
+            let tenBit = frame.pixelFormat
+                == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                || frame.pixelFormat
+                == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            let yFmt: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
+            let uvFmt: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
+            guard let (yRef, yTex) = makeCVTexture(
+                    pb, plane: 0, format: yFmt,
+                    width: frame.width, height: frame.height),
+                  let (uvRef, uvTex) = makeCVTexture(
+                    pb, plane: 1, format: uvFmt,
+                    width: (frame.width + 1) / 2,
+                    height: (frame.height + 1) / 2)
+            else { return false }
+            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = pb }
+            // Fused planar(+match quantize)+chroma pre-populate;
+            // vtMatchedBase/chromaCached below then hit.
+            _ = tryFusedRealBaseChroma(
+                cmd: cmd, frame: frame, y: yTex, uv: uvTex,
+                next: false, upcoming: true, amt: amt)
+            if vtMatchEnabled, smoothMode == .vt, tenBit {
+                guard let matched = vtMatchedBase(
+                        cmd: cmd, frame: frame, y: yTex, uv: uvTex,
+                        next: false, upcoming: true)
+                else { return false }
+                base = matched
+            } else if upcomingBasePTS == frame.pts,
+                      !upcomingBaseMatched,
+                      let slot = upcomingBaseTexture,
+                      slot.width == frame.width,
+                      slot.height == frame.height {
+                // Already converted (fused pre-populate above,
+                // or an earlier precompute attempt): do not
+                // re-encode the same planar pass.
+                base = slot
+            } else {
+                ensureBGRAtexture(&upcomingBaseTexture,
+                                  width: frame.width,
+                                  height: frame.height)
+                guard let slot = upcomingBaseTexture else { return false }
+                encodeSDRPlanar(cmd, y: yTex, uv: uvTex,
+                                out: slot, frame: frame)
+                upcomingBasePTS = frame.pts
+                upcomingBaseMatched = false
+                base = slot
+            }
+        } else if !frame.planarSDR {
+            var scratch: MTLTexture? = nil
+            guard let pb = frame.pixelBuffer,
+                  let tex = convertSDRBuffer(
+                      cmd: cmd, pb: pb, frame: frame,
+                      forceLimited: false, scratch: &scratch)
+            else { return false }
+            upcomingBaseTexture = tex
+            upcomingBasePTS = frame.pts
+            upcomingBaseMatched = false
+            base = tex
+        } else {
+            return false
+        }
+        guard let base,
+              let input = chromaCached(cmd: cmd, frame: frame,
+                                       base: base, amt: amt,
+                                       next: false, upcoming: true),
+              let up = upscaledCached(cmd: cmd, frame: frame,
+                                      input: input, outW: outW,
+                                      outH: outH, next: false,
+                                      upcoming: true)
+        else { return false }
+        // Detail extract also moves off the warp-peak draw, except
+        // VT-SR Raw/Detail0 where slot detail is not post-blended.
+        if genDetailPostPipeline != nil,
+           !(effectiveScalerMode == .vtsr
+             && !vtSRDetailMode.isStabilised) {
+            _ = ensureRealDetail(cmd: cmd, frame: frame, upTex: up,
+                                 next: false, upcoming: true)
+        }
+        upcomingTemporalCount += 1
+        return true
     }
 
     // MARK: VT-SR scaler (VideoToolbox low-latency super resolution)
@@ -4117,7 +7308,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Lookahead is the anti-flicker fix: with only cur/next queued,
     // NE jitter made exact-cache hits alternate with Temporal draws.
     func maybeComputeVTSR(outW: Int, outH: Int) {
-        guard scalerMode == .vtsr, staticFrame == nil,
+        guard scalerMode == .vtsr,
+              staticFrame == nil,
               let c = curFrame, !c.isHDR,
               outW > c.width || outH > c.height else { return }
         var frames: [VideoFrame] = [c]
@@ -4136,10 +7328,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         frames = frames.filter { seen.insert($0.pts).inserted }
             .sorted { $0.pts < $1.pts }
         if frames.count > 12 { frames = Array(frames.prefix(12)) }
+        // Register cuts in the whole lookahead chain BEFORE any job
+        // is enqueued: the first post-cut frame must reset the NE
+        // session + detail EMA, not be computed across the cut
+        // ~10 frames before pairCut would have existed.
+        noteCutChain(frames)
         vtSRLock.lock()
         vtSRCurrentPTS = c.pts
         vtSRCurrentGeneration = c.generation
-        if frames.count > 1 {
+        if sourceFrameInterval > 0 {
+            vtSRFrameInterval = sourceFrameInterval
+        } else if frames.count > 1 {
             let d = frames[1].pts - frames[0].pts
             if d > 0.001, d < 0.5 { vtSRFrameInterval = d }
         }
@@ -4148,24 +7347,73 @@ final class Renderer: NSObject, MTKViewDelegate {
         for f in frames {
             let key = vtSRKey(f, outW, outH)
             vtSRLock.lock()
-            let skip = vtSRCache[key] != nil
+            let known = vtSRCache[key] != nil
                 || vtSRComputingKeys.contains(key)
                 || vtSRFailedKeys.contains(vtSRFailKey(f, outW, outH))
-                || vtSRComputingKeys.count >= 12 // lookahead + slack, no stale backlog
+            let capFull = vtSRComputingKeys.count >= 12
+            let skip = known || capFull // lookahead + slack, no stale backlog
             if !skip { vtSRComputingKeys.insert(key) }
             vtSRLock.unlock()
-            if skip { continue }
+            if skip {
+                // Cap-full: stop here. Enqueueing a later frame while
+                // this one waits for a slot (slots free concurrently)
+                // would feed the session out of PTS order.
+                if capFull && !known { break }
+                continue
+            }
             vtSRQueue.async { [weak self] in
                 guard let self else { return }
                 // Drop work a seek/open superseded, or that playback
                 // already passed: NE time belongs to upcoming frames.
+                // Dropping creates a gap in what the session has
+                // seen; the ordered gate below resets the session
+                // before the next fed frame instead of crossing it.
                 self.vtSRLock.lock()
                 let stale = epoch != self.vtSREpoch
                     || f.generation != self.vtSRCurrentGeneration
                     || f.pts < self.vtSRCurrentPTS - 0.001
-                if stale { self.vtSRComputingKeys.remove(key) }
+                if stale {
+                    self.vtSRComputingKeys.remove(key)
+                    if epoch == self.vtSREpoch {
+                        self.vtSRStaleSkipCount += 1
+                    }
+                }
                 self.vtSRLock.unlock()
                 if stale { return }
+                // Ordered gate (serial queue = execution order):
+                // feed only the contiguous next PTS, or end the
+                // session first (cut/gap/backwards/first-after-
+                // reset) so this frame is a warmup feed on fresh
+                // NE state. computeVTSR honours vtSRSessionRetire.
+                self.vtSRLock.lock()
+                let interval = self.vtSRFrameInterval
+                let lastFed = self.vtSRSessionLastFedPTS
+                let delta = f.pts - lastFed
+                let contiguous = self.vtSRSessionLastFedGeneration
+                        == f.generation
+                    && delta > 0.001
+                    && (interval <= 0 || delta <= 1.65 * interval)
+                let firstFeed = self.vtSRSessionRetire
+                    || self.vtSRSessionLastFedGeneration != f.generation
+                    || lastFed < -1e17
+                let cut = self.isCutBefore(f)
+                if cut && !firstFeed {
+                    self.vtSRSessionRetire = true
+                    self.vtSRCutResetCount += 1
+                    self.vtSRWarmupCount += 1
+                } else if !contiguous && !firstFeed {
+                    self.vtSRSessionRetire = true
+                    self.vtSRGapResetCount += 1
+                    self.vtSRWarmupCount += 1
+                } else if contiguous && !cut {
+                    self.vtSROrderedCount += 1
+                } else {
+                    self.vtSRWarmupCount += 1
+                }
+                if firstFeed || cut || !contiguous {
+                    self.vtSRResetFeedCount += 1
+                }
+                self.vtSRLock.unlock()
                 let buffer = self.computeVTSR(frame: f, outW: outW, outH: outH)
                 self.vtSRLock.lock()
                 if let buffer, epoch == self.vtSREpoch {
@@ -4192,6 +7440,20 @@ final class Renderer: NSObject, MTKViewDelegate {
                         } ?? 0
                         let old = self.vtSRCacheOrder.remove(at: idx)
                         self.vtSRCache.removeValue(forKey: old)
+                    }
+                }
+                if epoch == self.vtSREpoch {
+                    if buffer != nil {
+                        self.vtSRSessionLastFedPTS = f.pts
+                        self.vtSRSessionLastFedGeneration = f.generation
+                    } else {
+                        // A failed job may have partially fed the
+                        // session: next frame resets, never crosses.
+                        self.vtSRSessionLastFedPTS = -1e18
+                        self.vtSRSessionLastFedGeneration = -1
+                        if self.vtSRProcessor != nil {
+                            self.vtSRSessionRetire = true
+                        }
                     }
                 }
                 self.vtSRComputingKeys.remove(key)
@@ -4248,7 +7510,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Seek/open: drop cache + invalidate queued NE work. Miss/held
     // counters reset only on open (per-file stats), not per seek.
     func clearVTSRCache(resetCounters: Bool) {
+        vtSRDetailValid = false // EMA history does not survive seek/open
+        vtSRDetailLastPTS = -1; vtSRDetailGeneration = -1
         vtSRLock.lock()
+        vtSRSessionLastFedPTS = -1e18
+        vtSRSessionLastFedGeneration = -1
+        // Fresh VT-SR session after seek/open: ended before next
+        // use on the serial VT-SR queue (no process() running then),
+        // never mid-process from the main thread.
+        if vtSRProcessor != nil { vtSRSessionRetire = true }
         vtSRCache.removeAll(); vtSRCacheOrder.removeAll()
         vtSRMissCountedKeys.removeAll(); vtSRHeldCountedKeys.removeAll()
         vtSRCurrentPTS = -1; vtSRCurrentGeneration = -1
@@ -4366,10 +7636,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             let sessionKey = "\(canvasW)x\(canvasH)|\(factor)|\(format)"
             let processor: VTFrameProcessor
-            if let existing = vtSRProcessor as? VTFrameProcessor,
-               vtSRSessionKey == sessionKey {
+            vtSRLock.lock()
+            let quarantined = vtSRQuarantinedID
+            let retire = vtSRSessionRetire
+            if retire { vtSRSessionRetire = false }
+            vtSRLock.unlock()
+            if !retire,
+               let existing = vtSRProcessor as? VTFrameProcessor,
+               vtSRSessionKey == sessionKey,
+               ObjectIdentifier(existing) != quarantined {
                 processor = existing
             } else {
+                // Retired (seek/open) or replaced (dims/factor
+                // change) session ends before the fresh one starts;
+                // a quarantined processor may still be inside a
+                // timed-out process(), so it is dropped, not ended.
+                if let old = vtSRProcessor as? VTFrameProcessor,
+                   ObjectIdentifier(old) != quarantined {
+                    endVTSession(old)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.vtSRSessionResetCount += 1
+                    }
+                }
+                vtSRProcessor = nil; vtSRSessionKey = ""
                 let proc = VTFrameProcessor()
                 do { try proc.startSession(configuration: config) } catch {
                     reasons.append("session failed \(canvasW)x\(canvasH): \(error)")
@@ -4423,17 +7712,40 @@ final class Renderer: NSObject, MTKViewDelegate {
             // this background queue (same pattern as VT interpolation).
             let sem = DispatchSemaphore(value: 0)
             var processError: Error? = nil
+            // Timeout quarantine: the Task may still be inside
+            // process() after we give up; that processor must not
+            // be reused (next attempt/call) until it finishes.
+            let stateLock = NSLock()
+            var processFinished = false, processTimedOut = false
             Task {
                 if #available(macOS 26.0, *) {
                     do {
                         for try await _ in processor.process(parameters: parameters) {}
                     } catch { processError = error }
                 }
+                stateLock.lock(); processFinished = true
+                let wasTimedOut = processTimedOut; stateLock.unlock()
+                if wasTimedOut {
+                    self.vtSRLock.lock()
+                    if self.vtSRQuarantinedID == ObjectIdentifier(processor) {
+                        self.vtSRQuarantinedID = nil
+                    }
+                    self.vtSRLock.unlock()
+                }
                 sem.signal()
             }
             if sem.wait(timeout: .now() + 2.0) == .timedOut {
-                reasons.append("process timed out \(canvasW)x\(canvasH)")
-                continue
+                stateLock.lock()
+                if processFinished {
+                    stateLock.unlock(); sem.wait() // finished at the line
+                } else {
+                    processTimedOut = true; stateLock.unlock()
+                    vtSRLock.lock()
+                    vtSRQuarantinedID = ObjectIdentifier(processor)
+                    vtSRLock.unlock()
+                    reasons.append("process timed out \(canvasW)x\(canvasH)")
+                    continue
+                }
             }
             if let processError {
                 reasons.append("process failed \(canvasW)x\(canvasH): \(processError)")
@@ -4617,7 +7929,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         pairCut = false
         flowReadyPair = nil
         if let c = curFrame, let n = nextFrameData {
-            pairCut = frameDiff(c, n) > 34 // live-action cuts: was 45 on blue-only diff
+            // Registry diff (once per pair, threshold 34: live-
+            // action cuts, was 45 on blue-only diff) -- the same
+            // cut the NE session gates and upcoming precompute see.
+            noteCutChain([c, n])
+            pairCut = isCutBefore(n)
         }
         // Generated first: maybeComputeFlow checks genCache/
         // genComputingKeys to decide if Flow fallback is needed at all.
@@ -4626,6 +7942,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     func flowKey(_ pair: (Double, Double)) -> String { "\(pair.0)-\(pair.1)" }
     func maybeComputeFlow() {
+        if seekWarmupActive, seekWarmupAnchorPTS == nil,
+           let c = curFrame {
+            seekWarmupAnchorPTS = c.pts
+            seekWarmupGeneration = c.generation
+        }
         // Flow fallback only where Flow itself is allowed (SDR <=2560).
         // VT at 4K/HDR falls back to Blend, never Flow.
         guard isFlowMode || (isGeneratedMode && (curFrame?.width ?? 0) <= 2560),
@@ -5095,11 +8416,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             // half a code dark. Adding a per-pixel hash threshold
             // before the shift keeps sub-8-bit detail spatially;
             // upscale/deband/post average it back to smooth
-            // gradients. Seed varies per frame (pts) so the pattern
-            // does not sit fixed on screen; prev/next seeds differ,
-            // so VT interpolation averages the noise further.
-            let ditherSeed = UInt32(truncatingIfNeeded: Int(f.pts * 24000))
-                &* 0x27D4EB2F
+            // gradients. Seed is STATIC (2026-12-28 flicker root):
+            // per-PTS animated seed fed NE a different noise field
+            // every pair, real/gen alternation shimmered all scaler
+            // modes (Smooth Off/Blend clean, Blur/Post Off still).
+            // Same pattern prev/next = temporally coherent, cancels
+            // in interpolation, static areas stay static.
+            let ditherSeed: UInt32 = 0x27D4EB2F
             func dithered8(_ v16: UInt16, _ x: Int, _ y: Int,
                            _ seed: UInt32, full: Bool,
                            chroma: Bool) -> UInt8 {
@@ -5537,19 +8860,48 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Cached VT/RIFE buffers for the current pair, nearest phase.
     func generatedPhaseBuffer(_ c: VideoFrame, _ n: VideoFrame,
                               alpha: Float) -> [CVPixelBuffer]? {
+        // Seek warmup: hold gen, present Blend/real while the fresh
+        // VT session settles on ordered pairs (lookahead keeps
+        // computing them). Nil here = Blend fallback in callers.
+        guard seekWarmupAllowsGen(c, n) else {
+            maybeComputeGenerated()
+            return nil
+        }
         let key = genKey(c, n)
         genLock.lock()
         let buffers = genCache[key]
-        if buffers?.count == 3 { genHitCount += 1 } else { genMissCount += 1 }
+        if (buffers?.count ?? 0) >= 3 { genHitCount += 1 } else { genMissCount += 1 }
         genLock.unlock()
-        guard let buffers, buffers.count == 3 else {
+        guard let buffers, buffers.count >= 3 else {
             maybeComputeGenerated()
             return nil
         }
         return buffers
     }
-    static func phaseIndex(_ alpha: Float) -> Int {
-        alpha < 0.375 ? 0 : alpha < 0.625 ? 1 : 2 // .2->.25 .4/.6->.5 .8->.75
+    // VT phases are dyadic only. Eighth phases (requesting 7)
+    // killed VT latency (process ~114ms, hit 0%, 2026-12-28), so
+    // VT stays at quarters .25/.5/.75 (process ~40ms) and the
+    // exact presentation alpha is blended between neighbouring
+    // points [real0, .25, .5, .75, real1]: .2=.2*real0+.8*.25,
+    // .4=.4*.25+.6*.5, .6=.6*.5+.4*.75, .8=.8*.75+.2*real1.
+    // No slot repeats a phase and motion timing is exact.
+    // RIFE timestep is arbitrary: exact slot phases directly.
+    static let vtPhases: [Float] = [0.25, 0.5, 0.75]
+    static let rifePhases: [Float] = [0.2, 0.4, 0.6, 0.8]
+    static func phaseIndex(_ alpha: Float, count: Int = 4) -> Int {
+        if count >= 4 { return slotIndex(alpha) }
+        return alpha < 0.375 ? 0 : alpha < 0.625 ? 1 : 2
+    }
+    // Cache slot for a presentation alpha (4 gen slots per pair).
+    static func slotIndex(_ alpha: Float) -> Int {
+        alpha < 0.3 ? 0 : alpha < 0.5 ? 1 : alpha < 0.7 ? 2 : 3
+    }
+    // Blend segment for exact alpha between VT quarter points.
+    // Endpoint index: -1 = real cur, 0/1/2 = VT phase, 3 = real next.
+    static func blendSpec(_ alpha: Float) -> (a: Int, b: Int, w: Float) {
+        let pts: [Float] = [0, 0.25, 0.5, 0.75, 1]
+        let a = min(3, max(0, Int(alpha / 0.25)))
+        return (a - 1, a, min(1, max(0, (alpha - pts[a]) / 0.25)))
     }
     func ensureBGRAtexture(_ tex: inout MTLTexture?, width: Int, height: Int) {
         if tex == nil || tex!.width != width || tex!.height != height
@@ -5557,7 +8909,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             tex = makeBGRAtexture(width: width, height: height)
         }
     }
-    // Already Spatial-upscaled VT phase for this pair, if cached.
+    // Already upscaled VT phase for this pair, if cached.
     // Phase-repeat draws (alpha .4/.6 both map to phase .5 at
     // 24->120Hz) reuse it and skip the NV12->BGRA + tone-map
     // conversion entirely: its result would be discarded anyway
@@ -5565,26 +8917,27 @@ final class Renderer: NSObject, MTKViewDelegate {
     func cachedGenUpscaled(c: VideoFrame, n: VideoFrame, alpha: Float,
                            outW: Int, outH: Int,
                            format: MTLPixelFormat) -> MTLTexture? {
-        let prefix = "vt:\(flowKey((c.pts, n.pts)))|vt|"
+        guard seekWarmupAllowsGen(c, n, countBlend: false) else {
+            return nil // warmup: no stale/settling slot presents
+        }
+        let prefix = "\(genKey(c, n))|vt|"
         guard genUpscaledKey.hasPrefix(prefix),
+              genUpscaledKey.contains("|\(genTierKey)|"),
               genUpscaledKey.hasSuffix("|\(outW)x\(outH)"),
-              let tex = genUpscaledTextures[Self.phaseIndex(alpha)],
+              let tex = genUpscaledTextures[Self.slotIndex(alpha)],
               tex.width == outW, tex.height == outH,
               tex.pixelFormat == format else { return nil }
         return tex
     }
-    // SDR generated BGRA/NV12 -> BGRA texture for post/scaler.
-    // Buffer dims, not source dims: downscaled VT input (<=1920 wide
-    // from 4K) generates smaller phases, Spatial-upscaled in draw.
-    func generatedSDRTexture(cmd: MTLCommandBuffer, c: VideoFrame,
-                             n: VideoFrame, alpha: Float) -> MTLTexture? {
-        guard let buffers = generatedPhaseBuffer(c, n, alpha: alpha) else { return nil }
-        let pb = buffers[Self.phaseIndex(alpha)]
+    // SDR buffer (VT phase or real endpoint) -> BGRA texture.
+    func convertSDRBuffer(cmd: MTLCommandBuffer, pb: CVPixelBuffer,
+                          frame: VideoFrame, forceLimited: Bool,
+                          scratch: inout MTLTexture?) -> MTLTexture? {
         let bw = CVPixelBufferGetWidth(pb), bh = CVPixelBufferGetHeight(pb)
         if CVPixelBufferGetPixelFormatType(pb)
-            == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-            // VT NV12 (only format macOS 26 VT accepts): planar SDR
-            // kernel -> BGRA intermediate, limited range, source matrix.
+            == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || CVPixelBufferGetPixelFormatType(pb)
+            == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
             guard sdrPlanarPipeline != nil,
                   let (yRef, yTex) = makeCVTexture(pb, plane: 0,
                                                    format: .r8Unorm,
@@ -5593,13 +8946,13 @@ final class Renderer: NSObject, MTKViewDelegate {
                     pb, plane: 1, format: .rg8Unorm,
                     width: (bw + 1) / 2, height: (bh + 1) / 2)
             else { return nil }
-            ensureBGRAtexture(&genConvertedTexture, width: bw, height: bh)
-            guard let out = genConvertedTexture else { return nil }
-            var gf = c
-            gf.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            gf.fullRange = false
+            ensureBGRAtexture(&scratch, width: bw, height: bh)
+            guard let out = scratch else { return nil }
+            var gf = frame
+            gf.pixelFormat = CVPixelBufferGetPixelFormatType(pb)
+            if forceLimited { gf.fullRange = false }
             encodeSDRPlanar(cmd, y: yTex, uv: uvTex, out: out, frame: gf)
-            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = buffers }
+            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = pb }
             return out
         }
         guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
@@ -5607,26 +8960,331 @@ final class Renderer: NSObject, MTKViewDelegate {
                 pb, plane: 0, format: .bgra8Unorm,
                 width: bw, height: bh)
         else { return nil }
-        cmd.addCompletedHandler { _ in _ = ref; _ = buffers }
+        cmd.addCompletedHandler { _ in _ = ref; _ = pb }
         return tex
     }
-    // HDR generated frame -> existing RPU tone-map into BGRA, then
-    // post. P010 (native or downscaled VT input) tone-maps planar;
-    // BGRA is PQ/HLG-encoded BT.2020 RGB (last-resort VT attempt)
-    // and tone-maps through the RGB kernel. Buffer dims throughout:
-    // downscaled phases are Spatial-upscaled to output in draw.
-    // Cur frame supplies RPU/peak uniforms (generated frame has none);
-    // smoothing not updated again (cur tone-map already did, or the
-    // EMA simply holds for this draw when we skip it).
-    func generatedHDRTexture(cmd: MTLCommandBuffer, c: VideoFrame,
+    // SDR generated frame at EXACT presentation alpha: VT quarter
+    // phases blended between neighbouring points incl. real ends
+    // (native-res blend, cached upscale per slot in caller).
+    // RIFE buffers are already exact slot phases: nearest wins.
+    // Buffer dims, not source dims: downscaled VT input (<=1920 wide
+    // from 4K) generates smaller phases, Spatial-upscaled in draw;
+    // endpoint dims mismatch falls back to nearest phase.
+    // chromaAmt > 0: Anime chroma BEFORE the exact-alpha blend
+    // when chromaPreBlend is set (root path): each endpoint is
+    // chroma-reconstructed first -- real endpoints reuse the
+    // chromaCached textures the scaler consumed, VT phase
+    // endpoints are chroma'd once per pair into cached slots --
+    // matching the real chain order (chroma per frame, then
+    // scaler). Fallback is the old fused blend+chroma kernel
+    // (interpChroma tile); chromaDone tells the caller not to
+    // run chroma again either way. Only the VT blend path can
+    // fuse/pre-blend; RIFE/fallback return false.
+    func generatedSDRTexture(cmd: MTLCommandBuffer, c: VideoFrame,
                              n: VideoFrame, alpha: Float,
-                             out: inout MTLTexture?) -> Bool {
+                             realCur: MTLTexture? = nil,
+                             realNext: MTLTexture? = nil,
+                             chromaAmt: Float = 0,
+                             blendOut: MTLTexture? = nil,
+                             realCurChroma: MTLTexture? = nil,
+                             realNextChroma: MTLTexture? = nil,
+                             chromaPreBlend: Bool = false,
+                             vtStabCur: MTLTexture? = nil,
+                             vtStabNext: MTLTexture? = nil,
+                             vtStabSeekGeneration: Int? = nil)
+        -> (tex: MTLTexture?, chromaDone: Bool, stabDone: Bool) {
+        // vtStabSeekGeneration non-nil (root SDR VT slot build
+        // only; RIFE/other callers pass nil, untouched): try the
+        // fused blend+stabilise one-pass kernel at each blend
+        // point below. stabDone tells the caller not to run the
+        // fallback stabilise pass. Fused ineligible = counted
+        // fallback, existing two-pass path runs unchanged.
+        genChromaFused = false
         guard let buffers = generatedPhaseBuffer(c, n, alpha: alpha)
-        else { return false }
-        let pb = buffers[Self.phaseIndex(alpha)]
+        else { return (nil, false, false) }
+        if buffers.count >= 4 {
+            return (convertSDRBuffer(
+                cmd: cmd, pb: buffers[Self.slotIndex(alpha)], frame: c,
+                forceLimited: true, scratch: &genConvertedTexture),
+                false, false)
+        }
+        let gw = CVPixelBufferGetWidth(buffers[0])
+        let gh = CVPixelBufferGetHeight(buffers[0])
+        func endpoint(_ idx: Int, scratch: inout MTLTexture?) -> MTLTexture? {
+            if idx == -1 {
+                if let realCur, realCur.width == gw, realCur.height == gh,
+                   realCur.pixelFormat == .bgra8Unorm { return realCur }
+                guard let pb = c.pixelBuffer else { return nil }
+                return convertSDRBuffer(cmd: cmd, pb: pb, frame: c,
+                                        forceLimited: false, scratch: &scratch)
+            }
+            if idx == 3 {
+                if let realNext, realNext.width == gw, realNext.height == gh,
+                   realNext.pixelFormat == .bgra8Unorm { return realNext }
+                guard let pb = n.pixelBuffer else { return nil }
+                return convertSDRBuffer(cmd: cmd, pb: pb, frame: n,
+                                        forceLimited: false, scratch: &scratch)
+            }
+            // VT phase endpoint, cached per pair: each quarter phase
+            // is an endpoint of two slots (.25 in .2 and .4, etc.)
+            // and was NV12->BGRA converted twice per pair. Convert
+            // once into its slot, reuse for the second slot.
+            let phaseKey = "\(genKey(c, n))|\(gw)x\(gh)"
+            if phaseKey != genPhaseCacheKey {
+                genPhaseCacheKey = phaseKey
+                genPhaseTextures = [nil, nil, nil]
+            }
+            if let t = genPhaseTextures[idx],
+               t.width == gw, t.height == gh {
+                genPhaseCacheHitCount += 1
+                return t
+            }
+            let fmt = CVPixelBufferGetPixelFormatType(buffers[idx])
+            let tex = convertSDRBuffer(cmd: cmd, pb: buffers[idx],
+                                       frame: c, forceLimited: true,
+                                       scratch: &genPhaseTextures[idx])
+            if tex == nil
+                || (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                // Failure (scratch holds stale content) or BGRA
+                // zero-copy return (nothing converted): no cache.
+                genPhaseTextures[idx] = nil
+            } else {
+                genPhaseConvertCount += 1
+            }
+            return tex
+        }
+        let spec = Self.blendSpec(alpha)
+        // Fused phase planar+chroma pre-populate (root chroma
+        // pre-blend only): each VT quarter phase used to take
+        // NV12->BGRA planar + chroma tile as two native passes
+        // (3 phases/pair). When both phase and phase-chroma
+        // caches miss for an endpoint, one dual-output encode
+        // fills both; endpoint()/chromaEndpoint() then hit.
+        // Partial hit = counted fallback, old passes unchanged.
+        if chromaPreBlend, chromaAmt > 0,
+           spec.w > 0.001, spec.w < 0.999 {
+            let phaseKey = "\(genKey(c, n))|\(gw)x\(gh)"
+            if phaseKey != genPhaseCacheKey {
+                genPhaseCacheKey = phaseKey
+                genPhaseTextures = [nil, nil, nil]
+            }
+            let chromaKey = "\(genKey(c, n))|\(gw)x\(gh)|\(chromaAmt)"
+            if chromaKey != genPhaseChromaKey {
+                genPhaseChromaKey = chromaKey
+                genPhaseChromaTextures = [nil, nil, nil]
+            }
+            for idx in [spec.a, spec.b] where idx >= 0 && idx <= 2 {
+                let phaseHit = genPhaseTextures[idx]?.width == gw
+                    && genPhaseTextures[idx]?.height == gh
+                let chromaHit = genPhaseChromaTextures[idx]?.width == gw
+                    && genPhaseChromaTextures[idx]?.height == gh
+                if phaseHit && chromaHit { continue }
+                if phaseHit || chromaHit {
+                    planarChromaFallbackCount += 1
+                    continue
+                }
+                let pb = buffers[idx]
+                let fmt = CVPixelBufferGetPixelFormatType(pb)
+                guard fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                        || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                      CVPixelBufferGetWidth(pb) == gw,
+                      CVPixelBufferGetHeight(pb) == gh,
+                      let (yRef, yTex) = makeCVTexture(
+                          pb, plane: 0, format: .r8Unorm,
+                          width: gw, height: gh),
+                      let (uvRef, uvTex) = makeCVTexture(
+                          pb, plane: 1, format: .rg8Unorm,
+                          width: (gw + 1) / 2, height: (gh + 1) / 2)
+                else {
+                    planarChromaFallbackCount += 1
+                    continue
+                }
+                var baseSlot = genPhaseTextures[idx]
+                if baseSlot?.width != gw || baseSlot?.height != gh {
+                    baseSlot = makeBGRAtexture(width: gw, height: gh)
+                }
+                var chromaSlot = genPhaseChromaTextures[idx]
+                if chromaSlot?.width != gw || chromaSlot?.height != gh {
+                    chromaSlot = makeBGRAtexture(width: gw, height: gh)
+                }
+                guard let baseSlot, let chromaSlot else {
+                    planarChromaFallbackCount += 1
+                    continue
+                }
+                var gf = c
+                gf.pixelFormat = fmt
+                gf.fullRange = false // forceLimited, as convertSDRBuffer
+                if encodePlanarChroma(
+                    cmd: cmd, y: yTex, uv: uvTex, baseOut: baseSlot,
+                    chromaOut: chromaSlot, frame: gf, amt: chromaAmt,
+                    match: false) {
+                    genPhaseTextures[idx] = baseSlot
+                    genPhaseChromaTextures[idx] = chromaSlot
+                    genPhaseConvertCount += 1
+                    planarChromaPhaseFusedCount += 1
+                    cmd.addCompletedHandler { _ in
+                        _ = yRef; _ = uvRef; _ = pb; _ = buffers
+                    }
+                } else {
+                    planarChromaFallbackCount += 1
+                }
+            }
+        }
+        if spec.w > 0.001, spec.w < 0.999,
+           let aTex = endpoint(spec.a, scratch: &genConvertedTexture),
+           let bTex = endpoint(spec.b, scratch: &genConvertedTextureB),
+           aTex.width == gw, aTex.height == gh,
+           bTex.width == gw, bTex.height == gh {
+            // Caller-owned blend target (cached gen slot base) or
+            // the shared scratch. Slot base avoids a native-res
+            // copy per gen slot on the detail-fused post path.
+            if blendOut == nil {
+                ensureBGRAtexture(&genBlendTexture, width: gw, height: gh)
+            }
+            if let out = (blendOut?.width == gw && blendOut?.height == gh
+                          && blendOut?.pixelFormat == .bgra8Unorm)
+                ? blendOut : genBlendTexture {
+                // Chroma pre-blend first (root path): blend the
+                // chroma-reconstructed endpoints, like the real
+                // chain. Any failure falls through to fused
+                // blend+chroma below, counted in Stats.
+                if chromaPreBlend, chromaAmt > 0, let chromaPipeline {
+                    func chromaEndpoint(_ idx: Int,
+                                        _ tex: MTLTexture) -> MTLTexture? {
+                        if idx == -1 {
+                            return (realCurChroma?.width == gw
+                                    && realCurChroma?.height == gh
+                                    && realCurChroma?.pixelFormat == .bgra8Unorm)
+                                ? realCurChroma : nil
+                        }
+                        if idx == 3 {
+                            return (realNextChroma?.width == gw
+                                    && realNextChroma?.height == gh
+                                    && realNextChroma?.pixelFormat == .bgra8Unorm)
+                                ? realNextChroma : nil
+                        }
+                        let key = "\(genKey(c, n))|\(gw)x\(gh)|\(chromaAmt)"
+                        if key != genPhaseChromaKey {
+                            genPhaseChromaKey = key
+                            genPhaseChromaTextures = [nil, nil, nil]
+                        }
+                        if let t = genPhaseChromaTextures[idx],
+                           t.width == gw, t.height == gh { return t }
+                        guard tex.pixelFormat == .bgra8Unorm
+                        else { return nil }
+                        ensureBGRAtexture(&genPhaseChromaTextures[idx],
+                                          width: gw, height: gh)
+                        guard let slot = genPhaseChromaTextures[idx],
+                              let enc = cmd.makeComputeCommandEncoder()
+                        else { return nil }
+                        var a = chromaAmt
+                        enc.setComputePipelineState(chromaPipeline)
+                        enc.setTexture(tex, index: 0)
+                        enc.setTexture(slot, index: 1)
+                        enc.setBytes(&a, length: MemoryLayout<Float>.size,
+                                     index: 0)
+                        enc.dispatchThreadgroups(
+                            MTLSize(width: (gw + 15) / 16,
+                                    height: (gh + 15) / 16, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                        enc.endEncoding()
+                        chromaTileEncodeCount += 1
+                        return slot
+                    }
+                    if let aChroma = chromaEndpoint(spec.a, aTex),
+                       let bChroma = chromaEndpoint(spec.b, bTex) {
+                        // Fused blend+stabilise first (one native
+                        // pass, chroma domain endpoints); nil =
+                        // counted fallback to blend + stabilise.
+                        if let seekGen = vtStabSeekGeneration,
+                           let fused = encodeVTBlendStabilize(
+                               cmd: cmd, phaseA: aChroma,
+                               phaseB: bChroma, blendW: spec.w,
+                               curBase: realCurChroma,
+                               nextBase: realNextChroma,
+                               c: c, n: n, alpha: alpha,
+                               chromaAmt: chromaAmt,
+                               seekGeneration: seekGen) {
+                            genBlendCount += 1
+                            genChromaFused = true
+                            genChromaPreBlendCount += 1
+                            cmd.addCompletedHandler { _ in _ = buffers }
+                            return (fused, true, true)
+                        }
+                        if encodeInterp(cmd: cmd, prev: aChroma,
+                                        next: bChroma,
+                                        flow: bChroma, alpha: spec.w,
+                                        useFlow: false,
+                                        fusedChromaAmt: nil, out: out) {
+                            genBlendCount += 1
+                            genChromaFused = true // chroma done
+                            genChromaPreBlendCount += 1
+                            cmd.addCompletedHandler { _ in _ = buffers }
+                            return (out, true, false)
+                        }
+                    }
+                    genChromaPreBlendFallbackCount += 1
+                }
+                // Blend+chroma fused next (one native pass, no
+                // intermediate texture); plain blend if the fused
+                // kernel rejects the formats.
+                if chromaAmt > 0,
+                   encodeInterp(cmd: cmd, prev: aTex, next: bTex,
+                                flow: bTex, alpha: spec.w,
+                                useFlow: false,
+                                fusedChromaAmt: chromaAmt, out: out) {
+                    // Blend+chroma domain: stabilise cannot fuse
+                    // here (chroma kernel is not a plain mix), so
+                    // the caller stabilises as a second pass.
+                    if vtStabSeekGeneration != nil,
+                       vtStabStrength > 0 {
+                        vtBlendStabFallbackCount += 1
+                    }
+                    genBlendCount += 1
+                    genChromaFused = true
+                    cmd.addCompletedHandler { _ in _ = buffers }
+                    return (out, true, false)
+                }
+                // Plain blend: fused blend+stabilise first (raw
+                // endpoints; caller chroma pass still runs after
+                // when amt > 0, reading the stabilised texture).
+                if let seekGen = vtStabSeekGeneration,
+                   let fused = encodeVTBlendStabilize(
+                       cmd: cmd, phaseA: aTex, phaseB: bTex,
+                       blendW: spec.w, curBase: vtStabCur,
+                       nextBase: vtStabNext, c: c, n: n,
+                       alpha: alpha, chromaAmt: chromaAmt,
+                       seekGeneration: seekGen) {
+                    genBlendCount += 1
+                    cmd.addCompletedHandler { _ in _ = buffers }
+                    return (fused, false, true)
+                }
+                if encodeInterp(cmd: cmd, prev: aTex, next: bTex,
+                                flow: bTex, alpha: spec.w,
+                                useFlow: false,
+                                fusedChromaAmt: nil, out: out) {
+                    genBlendCount += 1
+                    cmd.addCompletedHandler { _ in _ = buffers }
+                    return (out, false, false)
+                }
+            }
+        }
+        return (convertSDRBuffer(
+            cmd: cmd, pb: buffers[Self.phaseIndex(alpha, count: buffers.count)],
+            frame: c, forceLimited: true,
+            scratch: &genConvertedTexture), false, false)
+    }
+    // HDR buffer (VT phase or real endpoint) -> RPU tone-map.
+    // Cur frame supplies RPU/peak uniforms for generated phases;
+    // real endpoints use their own frame. Smoothing never updated.
+    func convertHDRBuffer(cmd: MTLCommandBuffer, pb: CVPixelBuffer,
+                          frame: VideoFrame,
+                          out: inout MTLTexture?) -> Bool {
         let bw = CVPixelBufferGetWidth(pb), bh = CVPixelBufferGetHeight(pb)
-        if CVPixelBufferGetPixelFormatType(pb)
-            == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        if fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
             guard hdrPlanarPipeline != nil,
                   let (yRef, yTex) = makeCVTexture(pb, plane: 0,
                                                    format: .r16Unorm,
@@ -5638,15 +9296,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             ensureTexture(&out, format: hdrIntermediateFormat, width: bw, height: bh)
             guard let out else { return false }
             encodeHDRPlanar(cmd, y: yTex, uv: uvTex, out: out,
-                            frame: c, updateSmoothing: false)
-            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = buffers }
+                            frame: frame, updateSmoothing: false)
+            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = pb }
             return true
         }
-        if CVPixelBufferGetPixelFormatType(pb)
-            == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+        if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
             // VT NV12 HDR: PQ/HLG BT.2020 codes in 8-bit. Planar SDR
             // kernel (BT.2020, limited) -> PQ RGB BGRA intermediate,
-            // then the HDR RGB tone-map kernel into out.
+            // then the HDR RGB tone-map kernel into out. Encoder
+            // created AFTER encodeSDRPlanar (Metal assertion crash
+            // 2026-12-26 if a second encoder opens while first open).
             guard sdrPlanarPipeline != nil, let hdrPipeline,
                   let (yRef, yTex) = makeCVTexture(pb, plane: 0,
                                                    format: .r8Unorm,
@@ -5659,21 +9318,17 @@ final class Renderer: NSObject, MTKViewDelegate {
             ensureTexture(&out, format: hdrIntermediateFormat, width: bw, height: bh)
             guard let mid = genConvertedTexture, let out
             else { return false }
-            var gf = c
+            var gf = frame
             gf.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             gf.fullRange = false
             gf.colorMatrix = 2 // BT.2020
-            // Encoder must be created AFTER encodeSDRPlanar: it makes
-            // its own encoder on cmd, and a second encoder while this
-            // one was open asserted in Metal (crash 2026-12-26,
-            // tryCoalescingPreviousComputeCommandEncoder).
             encodeSDRPlanar(cmd, y: yTex, uv: uvTex, out: mid, frame: gf)
             guard let enc = cmd.makeComputeCommandEncoder()
             else { return false }
             enc.setComputePipelineState(hdrPipeline)
             enc.setTexture(mid, index: 0)
             enc.setTexture(out, index: 1)
-            let uniformData = hdrUniformData(frame: c, updateSmoothing: false)
+            let uniformData = hdrUniformData(frame: frame, updateSmoothing: false)
             uniformData.withUnsafeBytes { raw in
                 enc.setBytes(raw.baseAddress!, length: uniformData.count, index: 0)
             }
@@ -5681,10 +9336,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 16,
                                                                depth: 1))
             enc.endEncoding()
-            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = buffers }
+            cmd.addCompletedHandler { _ in _ = yRef; _ = uvRef; _ = pb }
             return true
         }
-        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+        guard fmt == kCVPixelFormatType_32BGRA,
               let hdrPipeline,
               let (ref, tex) = makeCVTexture(pb, plane: 0,
                                              format: .bgra8Unorm,
@@ -5696,7 +9351,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setComputePipelineState(hdrPipeline)
         enc.setTexture(tex, index: 0)
         enc.setTexture(out, index: 1)
-        let uniformData = hdrUniformData(frame: c, updateSmoothing: false)
+        let uniformData = hdrUniformData(frame: frame, updateSmoothing: false)
         uniformData.withUnsafeBytes { raw in
             enc.setBytes(raw.baseAddress!, length: uniformData.count, index: 0)
         }
@@ -5704,8 +9359,57 @@ final class Renderer: NSObject, MTKViewDelegate {
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16,
                                                            depth: 1))
         enc.endEncoding()
-        cmd.addCompletedHandler { _ in _ = ref; _ = buffers }
+        cmd.addCompletedHandler { _ in _ = ref; _ = pb }
         return true
+    }
+    // HDR generated frame at EXACT presentation alpha: VT quarter
+    // phases tone-mapped then blended between neighbouring points
+    // incl. real ends. Endpoint dims mismatch (downscaled VT from
+    // 4K) falls back to nearest phase. P010 tone-maps planar; BGRA
+    // is PQ/HLG BT.2020 RGB through the RGB kernel.
+    func generatedHDRTexture(cmd: MTLCommandBuffer, c: VideoFrame,
+                             n: VideoFrame, alpha: Float,
+                             out: inout MTLTexture?) -> Bool {
+        guard let buffers = generatedPhaseBuffer(c, n, alpha: alpha)
+        else { return false }
+        let gw = CVPixelBufferGetWidth(buffers[0])
+        let gh = CVPixelBufferGetHeight(buffers[0])
+        func endpoint(_ idx: Int, scratch: inout MTLTexture?) -> Bool {
+            if idx == -1 {
+                guard let pb = c.pixelBuffer,
+                      CVPixelBufferGetWidth(pb) == gw,
+                      CVPixelBufferGetHeight(pb) == gh else { return false }
+                return convertHDRBuffer(cmd: cmd, pb: pb, frame: c, out: &scratch)
+            }
+            if idx == 3 {
+                guard let pb = n.pixelBuffer,
+                      CVPixelBufferGetWidth(pb) == gw,
+                      CVPixelBufferGetHeight(pb) == gh else { return false }
+                return convertHDRBuffer(cmd: cmd, pb: pb, frame: n, out: &scratch)
+            }
+            return convertHDRBuffer(cmd: cmd, pb: buffers[idx], frame: c,
+                                    out: &scratch)
+        }
+        let spec = Self.blendSpec(alpha)
+        if buffers.count == 3, spec.w > 0.001, spec.w < 0.999,
+           endpoint(spec.a, scratch: &genHDRTextureA),
+           endpoint(spec.b, scratch: &genHDRTextureB),
+           let aTex = genHDRTextureA, let bTex = genHDRTextureB,
+           aTex.width == gw, aTex.height == gh,
+           bTex.width == gw, bTex.height == gh {
+            ensureTexture(&out, format: hdrIntermediateFormat, width: gw, height: gh)
+            if let outTex = out,
+               encodeInterp(cmd: cmd, prev: aTex, next: bTex, flow: bTex,
+                            alpha: spec.w, useFlow: false,
+                            fusedChromaAmt: nil, out: outTex) {
+                genBlendCount += 1
+                cmd.addCompletedHandler { _ in _ = buffers }
+                return true
+            }
+        }
+        return convertHDRBuffer(
+            cmd: cmd, pb: buffers[Self.phaseIndex(alpha, count: buffers.count)],
+            frame: c, out: &out)
     }
     // Spatial-upscale a (possibly downscaled) VT generated frame to
     // output size. Dedicated scaler: the main scaler is bypassed at
@@ -5714,9 +9418,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     // post pass bilinear-sample the smaller input (still correct).
     func encodeVTSpatial(cmd: MTLCommandBuffer, input: MTLTexture,
                          outW: Int, outH: Int,
-                         existing: MTLTexture?) -> MTLTexture? {
+                         existing: MTLTexture?,
+                         genBase: Bool = false) -> MTLTexture? {
         let key = "\(input.width)x\(input.height)->\(outW)x\(outH)|\(input.pixelFormat.rawValue)"
-        if vtSpatialScaler == nil || vtSpatialKey != key {
+        var scaler = genBase ? genBaseSpatialScaler : vtSpatialScaler
+        var scalerKey = genBase ? genBaseSpatialKey : vtSpatialKey
+        if scaler == nil || scalerKey != key {
             let desc = MTLFXSpatialScalerDescriptor()
             desc.inputWidth = input.width; desc.inputHeight = input.height
             desc.outputWidth = outW; desc.outputHeight = outH
@@ -5725,23 +9432,44 @@ final class Renderer: NSObject, MTKViewDelegate {
             // Linear HDR (EDR) must not get perceptual processing.
             desc.colorProcessingMode = input.pixelFormat == .rgba16Float
                 ? .linear : .perceptual
-            vtSpatialScaler = desc.makeSpatialScaler(device: device)
-            vtSpatialKey = key
-            if vtSpatialScaler == nil {
+            scaler = desc.makeSpatialScaler(device: device)
+            scalerKey = key
+            if scaler == nil {
                 genLogOnce("vt-spatial-\(key)",
                            "RyuMetal VT: Spatial scaler \(key) unavailable, post bilinear fallback")
             }
+            if genBase {
+                genBaseSpatialScaler = scaler; genBaseSpatialKey = scalerKey
+            } else {
+                vtSpatialScaler = scaler; vtSpatialKey = scalerKey
+            }
         }
-        guard let vtSpatialScaler else { return nil }
+        guard let scaler else { return nil }
         var slot = existing
         if slot == nil || slot!.width != outW || slot!.height != outH
             || slot!.pixelFormat != input.pixelFormat {
             slot = makeTexture(format: input.pixelFormat, width: outW, height: outH)
         }
         guard let slot else { return nil }
-        vtSpatialScaler.colorTexture = input
-        vtSpatialScaler.outputTexture = slot
-        vtSpatialScaler.encode(commandBuffer: cmd)
+        scaler.colorTexture = input
+        scaler.outputTexture = slot
+        scaler.encode(commandBuffer: cmd)
+        return slot
+    }
+    // Spatial-upscale a generated phase to output size: the
+    // deterministic, history-free, jitter-free base everywhere.
+    // The root path adds detail transferred from the upscaled real
+    // pair on top of this base; paths with no upscaled pair (HDR,
+    // bypass, old path) present this base as-is. Caller supplies
+    // the plain-words Stats label for what was actually applied.
+    func encodeGenUpscale(cmd: MTLCommandBuffer, input: MTLTexture,
+                          outW: Int, outH: Int,
+                          existing: MTLTexture?,
+                          label: String) -> MTLTexture? {
+        let slot = encodeVTSpatial(cmd: cmd, input: input,
+                                   outW: outW, outH: outH,
+                                   existing: existing)
+        if slot != nil { lastGenScalerLabel = label }
         return slot
     }
     // Energy mode: only paused/static/no-file cap the draw rate.
@@ -5773,12 +9501,23 @@ final class Renderer: NSObject, MTKViewDelegate {
             genLock.unlock()
             if hardFailed { return }
         }
-        // Lookahead: with ~2s decoded ahead, precompute up to 6
-        // pairs SDR (~250ms at 24fps, NE jitter absorbed) / 3 pairs
-        // wide-or-HDR (VT there may run slower than realtime; stale
-        // backlog helps nobody, Blend covers while behind).
+        // Lookahead: with ~2s decoded ahead, precompute pairs
+        // ahead so NE jitter / heavy scenes are absorbed by lead
+        // built in light scenes. Pool1 serial (default) gets 12
+        // pairs SDR (~500ms lead at 24fps; VT avg 47.6ms vs the
+        // 41.7ms interval, so lead depth is what holds the hit
+        // rate at 1x) and a 16-pair cache (at most ~142MiB of
+        // 1080p-canvas NV12 phases; the prune limit must stay
+        // above maxPairs or oldest-PTS eviction would drop the
+        // next due pair). Pool2/RIFE keep 6 pairs / 12 cache
+        // (RIFE BGRA phases are ~4x the bytes per pair), wide/HDR
+        // keep 6 / 8 (decode queue is shallower there and phases
+        // may be larger; stale backlog helps nobody, Blend
+        // covers while behind).
         let wide = c.width > 2560 || c.isHDR
-        let maxPairs = 6 // deeper lead: pair compute ~55ms > interval
+        let serialVT = smoothMode == .vt && vtPoolSerial
+        let maxPairs = (!wide && serialVT) ? 12 : 6
+        let cacheLimit = wide ? 8 : (serialVT ? 16 : 12)
         var chain: [VideoFrame] = [c, n]
         if let upcoming = player?.peekFrames(maxPairs + 1) {
             for f in upcoming where f.generation == c.generation
@@ -5791,24 +9530,117 @@ final class Renderer: NSObject, MTKViewDelegate {
         for i in 0..<(chain.count - 1) where pairs.count < maxPairs {
             pairs.append((chain[i], chain[i + 1]))
         }
-        genLock.lock(); let epoch = genEpoch; genLock.unlock()
+        // Register cuts across the whole lookahead chain before
+        // enqueueing: cut-crossing pairs are never fed to the NE
+        // session (presentation snaps across a cut anyway) and the
+        // first post-cut pair runs on a fresh session.
+        noteCutChain(chain)
+        if seekWarmupActive, seekWarmupAnchorPTS == nil {
+            seekWarmupAnchorPTS = c.pts
+            seekWarmupGeneration = c.generation
+        }
+        genLock.lock()
+        let epoch = genEpoch
+        genCurrentPTS = c.pts; genCurrentGeneration = c.generation
+        genLock.unlock()
         for (a, b) in pairs {
             let key = genKey(a, b)
             genLock.lock()
-            let skip = genCache[key] != nil || genComputingKeys.contains(key)
-                || genComputingKeys.count >= maxPairs
+            let known = genCache[key] != nil
+                || genComputingKeys.contains(key)
+            let capFull = genComputingKeys.count >= maxPairs
+            let skip = known || capFull
             if !skip { genComputingKeys.insert(key) }
             genLock.unlock()
-            if skip { continue }
+            if skip {
+                // Cap-full: stop. A later pair enqueued while this
+                // one waits would reach the session out of order
+                // (slots free concurrently with this loop).
+                if capFull && !known { break }
+                continue
+            }
             let mode = smoothMode
-            genQueue.async { [weak self] in
+            // Pool1 serial (default): VT jobs FIFO on the serial
+            // queue (pairs reach the single session in PTS order).
+            // RIFE gets its own FIFO serial queue (same invariant).
+            // Only Pool2 A/B VT keeps the concurrent queue, labelled
+            // as the flicker exception it is.
+            let queue = serialVT ? vtSerialGenQueue
+                : mode == .rife ? rifeSerialGenQueue : genQueue
+            queue.async { [weak self] in
                 guard let self else { return }
-                // Seek/open superseded this pair: don't burn NE time.
+                // Seek/open superseded this pair, or it was already
+                // presented (Blend covered it while VT was behind):
+                // computing it now only delays live pairs, and with
+                // a 12-deep serial queue that death-spirals. Skip
+                // so the queue catches up to live pairs.
                 self.genLock.lock()
-                let stale = epoch != self.genEpoch
+                let epochStale = epoch != self.genEpoch
+                let pastPair = !epochStale
+                    && a.generation == self.genCurrentGeneration
+                    && a.pts < self.genCurrentPTS
+                    && b.pts <= self.genCurrentPTS
+                if pastPair { self.genStaleSkipCount += 1 }
+                let stale = epochStale || pastPair
                 if stale { self.genComputingKeys.remove(key) }
                 self.genLock.unlock()
                 if stale { return }
+                // Cut-crossing pair: gen frames across a cut are
+                // never presented (alpha snaps), so never feed the
+                // pair to a stateful session either. The next pair
+                // is the first post-cut pair and resets first.
+                if self.isCutBefore(b) {
+                    self.genLock.lock()
+                    if mode == .vt {
+                        self.vtCutSkipCount += 1
+                        if serialVT {
+                            self.vtSessionRetirePending = true
+                            self.vtCutResetCount += 1
+                        }
+                    } else {
+                        self.rifeCutSkipCount += 1
+                    }
+                    self.genComputingKeys.remove(key)
+                    self.genLock.unlock()
+                    return
+                }
+                // Ordered gate: Pool1 VT feeds only the contiguous
+                // next pair, or retires the session first (stale-
+                // skip gap, cut start, failure, first after reset)
+                // so this pair is a warmup feed on fresh NE state.
+                if mode == .vt, serialVT {
+                    self.genLock.lock()
+                    let lastPair = self.vtSessionLastPairPTS
+                    let delta = a.pts - lastPair
+                    let interval = b.pts - a.pts
+                    let contiguous = self.vtSessionLastGeneration
+                            == a.generation
+                        && delta > 0.001
+                        && interval > 0.001
+                        && delta <= 1.65 * interval
+                    let firstFeed = self.vtSessionRetirePending
+                        || self.vtSessionLastGeneration != a.generation
+                        || lastPair < -1e17
+                    let cutStart = self.isCutBefore(a)
+                    if cutStart && !firstFeed {
+                        self.vtSessionRetirePending = true
+                        self.vtCutResetCount += 1
+                        self.vtWarmupCount += 1
+                    } else if !contiguous && !firstFeed {
+                        self.vtSessionRetirePending = true
+                        self.vtGapResetCount += 1
+                        self.vtWarmupCount += 1
+                    } else if contiguous && !cutStart {
+                        self.vtOrderedCount += 1
+                    } else {
+                        self.vtWarmupCount += 1
+                    }
+                    self.genLock.unlock()
+                } else if mode == .rife {
+                    self.genLock.lock()
+                    self.rifeOrderedCount += 1
+                    self.genLock.unlock()
+                }
                 let buffers: [CVPixelBuffer]?
                 if mode == .vt {
                     buffers = self.computeVT(prev: a, next: b)
@@ -5818,13 +9650,34 @@ final class Renderer: NSObject, MTKViewDelegate {
                     self.rifeSem.signal()
                 }
                 self.genLock.lock()
-                if let buffers, buffers.count == 3, epoch == self.genEpoch {
+                if mode == .vt, serialVT, epoch == self.genEpoch {
+                    if let buffers, buffers.count >= 3 {
+                        self.vtSessionLastPairPTS = a.pts
+                        self.vtSessionLastGeneration = a.generation
+                    } else {
+                        // Failed job may have partially fed the
+                        // session: next pair resets, never crosses.
+                        self.vtSessionLastPairPTS = -1e18
+                        self.vtSessionLastGeneration = -1
+                        self.vtSessionRetirePending = true
+                    }
+                }
+                if let buffers, buffers.count >= 3, epoch == self.genEpoch {
                     self.genCache[key] = buffers
+                    // Seek warmup: ordered pairs completed on the
+                    // fresh session (serial queue = PTS order;
+                    // Pool2 out-of-order completions only count
+                    // when they advance past the last counted PTS).
+                    if mode == .vt || mode == .rife,
+                       a.pts > self.seekWarmupLastCompletedPTS {
+                        self.seekWarmupCompletedPairs += 1
+                        self.seekWarmupLastCompletedPTS = a.pts
+                    }
                 }
                 self.genComputingKeys.remove(key)
                 let genFailed = buffers == nil
-                // 4K/HDR phases are ~28MB/pair: keep fewer cached.
-                self.pruneGenCacheLocked(limit: wide ? 8 : 12)
+                // Cache limit from above (wide fewer, Pool1 deeper).
+                self.pruneGenCacheLocked(limit: cacheLimit)
                 self.genLock.unlock()
                 if genFailed {
                     // Hard-fail/fallback: start Vision flow now instead
@@ -5891,8 +9744,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // into the IOSurface planes VT reads, replacing the CPU
     // conversion measured at 11.2ms/pair (4K DV8) / 6.1ms (anime).
     // Same geometry/dither/range semantics as makeScaledNV12Buffer
-    // + embedNV12InCanvas (bilinear, hash-threshold dither with pts
-    // seed, full-range compression in the limited domain, canvas
+    // + embedNV12InCanvas (bilinear, hash-threshold dither, static seed, full-range compression in the limited domain, canvas
     // borders Y=16 UV=128). Any failure returns nil and the caller
     // falls back to the CPU path; non-zero-copy sources (yPlane /
     // BGRA) always take CPU. Runs on the gen queue: own command
@@ -6052,7 +9904,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                        "RyuMetal VT: GPU NV12 input texture failed, CPU prep")
             return nil
         }
-        _ = (srcYRef, srcUVRef, dstYRef, dstUVRef) // keep alive to wait
+        // CVMetalTexture refs must outlive the GPU work: a bare
+        // `_ = (refs)` lets ARC release them before wait (audit).
         struct VTNV12Uniforms {
             var srcW: Int32; var srcH: Int32
             var contentW: Int32; var contentH: Int32
@@ -6060,10 +9913,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             var tenBit: Int32; var fullRange: Int32
             var chroma: Int32; var seed: UInt32
         }
-        let seed = UInt32(truncatingIfNeeded: Int(f.pts * 24000))
-            &* 0x27D4EB2F
+        // Static seed: animated per-PTS dither shimmered through NE.
+        let seed: UInt32 = 0x27D4EB2F
         let ox = ((canvasW - contentW) / 2) & ~1
         let oy = ((canvasH - contentH) / 2) & ~1
+        withExtendedLifetime((srcYRef, srcUVRef, dstYRef, dstUVRef, srcPB, pb)) {
         enc.setComputePipelineState(pipeline)
         var yU = VTNV12Uniforms(
             srcW: Int32(f.width), srcH: Int32(f.height),
@@ -6095,6 +9949,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+        } // withExtendedLifetime refs
         if cmd.status == .error {
             genLogOnce("vt-gpu-input-cmd",
                        "RyuMetal VT: GPU NV12 input command failed, CPU prep")
@@ -6331,6 +10186,55 @@ final class Renderer: NSObject, MTKViewDelegate {
                hard: true, width: w, height: h, hdr: hdr)
         return nil
     }
+    // Sparse mean Y/Cb/Cr codes of an 8-bit biplanar (NV12)
+    // buffer: ~128x72 sample grid, CPU read-only lock. Nil for
+    // other formats. Cheap enough every 4th pair (~9k Y reads).
+    func sampleNV12Mean(_ pb: CVPixelBuffer) -> [Double]? {
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        guard fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+              let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1)
+        else { return nil }
+        let w = CVPixelBufferGetWidthOfPlane(pb, 0)
+        let h = CVPixelBufferGetHeightOfPlane(pb, 0)
+        let yRow = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+        let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+        let uvRow = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+        guard w > 0, h > 0, uvW > 0, uvH > 0 else { return nil }
+        let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+        let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+        let stepX = max(1, w / 128), stepY = max(1, h / 72)
+        var ySum = 0.0, yN = 0.0
+        var yy = stepY / 2
+        while yy < h {
+            var xx = stepX / 2
+            while xx < w {
+                ySum += Double(yPtr[yy * yRow + xx]); yN += 1
+                xx += stepX
+            }
+            yy += stepY
+        }
+        let uvStepX = max(1, uvW / 128), uvStepY = max(1, uvH / 72)
+        var cbSum = 0.0, crSum = 0.0, uvN = 0.0
+        var uy = uvStepY / 2
+        while uy < uvH {
+            var ux = uvStepX / 2
+            while ux < uvW {
+                cbSum += Double(uvPtr[uy * uvRow + ux * 2])
+                crSum += Double(uvPtr[uy * uvRow + ux * 2 + 1])
+                uvN += 1
+                ux += uvStepX
+            }
+            uy += uvStepY
+        }
+        guard yN > 0, uvN > 0 else { return nil }
+        return [ySum / yN, cbSum / uvN, crSum / uvN]
+    }
     // One VT attempt at att dims/format. Returns (buffers, nil) or
     // (nil, reason); never latches hard-fail itself — the chain in
     // computeVT decides. Session is reused when dims/format match.
@@ -6343,7 +10247,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard VTLowLatencyFrameInterpolationConfiguration.isSupported,
               let config = VTLowLatencyFrameInterpolationConfiguration(
                   frameWidth: aw, frameHeight: ah,
-                  numberOfInterpolatedFrames: 3)
+                  numberOfInterpolatedFrames: 3) // quarters; exact alpha blended (eighths killed latency)
         else {
             return (nil, "config rejected \(aw)x\(ah)\(hdr ? " HDR" : "")")
         }
@@ -6353,30 +10257,96 @@ final class Renderer: NSObject, MTKViewDelegate {
             return (nil, "\(Player.fourCC(wanted)) unsupported at "
                     + "\(aw)x\(ah) (has \(supported))")
         }
-        // Session pool (2): one VT pair takes ~55ms > 41.7ms pair
-        // interval, so a single serial session falls behind forever
-        // and generated frames never reach the draw (no-gen).
+        // Session pool: Pool1 serial is the default (cap 1, FIFO
+        // serial queue, pairs in PTS order -- pool-2 concurrent
+        // stateful sessions fed out of order were the flicker
+        // root, 2026-12-28 eye verdict). Pool2 (cap 2) is only
+        // the right-click Stats A/B. Extra idle sessions from
+        // Pool2 mode are pruned on acquire so pairs cannot
+        // alternate sessions; a still-busy pre-toggle session
+        // makes Pool1 wait rather than run a second session
+        // concurrently.
+        let poolCap = vtPoolSerial ? 1 : 2
         let processor: VTFrameProcessor
         var poolID = -1
+        var poolEpoch = 0 // genEpoch this session belongs to
         while true {
+            var sessionsToEnd: [Any] = [] // idle evicted/pruned, ended unlocked
             genLock.lock()
+            poolEpoch = genEpoch
+            // Ordered gate retire: a cut/gap/failure marked the
+            // session discontinuous. End every idle current-epoch
+            // session before acquiring, so this pair starts fresh
+            // NE state; a busy session is waited on below and
+            // evicted here once idle. Creation clears the flag.
+            if vtSessionRetirePending,
+               vtPool.contains(where: {
+                   !$0.busy && $0.epoch == poolEpoch }) {
+                vtPool.removeAll { entry in
+                    if !entry.busy, entry.epoch == poolEpoch {
+                        sessionsToEnd.append(entry.proc)
+                        return true
+                    }
+                    return false
+                }
+                genLock.unlock()
+                for proc in sessionsToEnd { endVTSession(proc) }
+                if !sessionsToEnd.isEmpty {
+                    let ended = sessionsToEnd.count
+                    DispatchQueue.main.async { [weak self] in
+                        self?.vtSessionResetCount += ended
+                    }
+                }
+                continue
+            }
+            // Only current-epoch sessions may be reused: a seek ends
+            // idle sessions and retires busy ones (releasePool ends
+            // them), so post-seek pairs always run on a fresh
+            // session. A busy retired session does not block the
+            // fresh one; its buffers are epoch-discarded.
             if let i = vtPool.firstIndex(where: {
-                !$0.busy && $0.w == aw && $0.h == ah && $0.fmt == wanted }) {
+                !$0.busy && $0.epoch == poolEpoch
+                    && $0.w == aw && $0.h == ah && $0.fmt == wanted }) {
+                if vtPoolSerial,
+                   vtPool.contains(where: {
+                       $0.busy && $0.epoch == poolEpoch }) {
+                    genLock.unlock()
+                    vtPoolSem.wait() // pre-toggle session still busy
+                    continue
+                }
                 vtPool[i].busy = true; poolID = vtPool[i].id
                 processor = vtPool[i].proc as! VTFrameProcessor
-                genLock.unlock(); break
+                if vtPoolSerial {
+                    vtPool.removeAll { entry in
+                        if !entry.busy {
+                            sessionsToEnd.append(entry.proc); return true
+                        }
+                        return false
+                    }
+                }
+                genLock.unlock()
+                for proc in sessionsToEnd { endVTSession(proc) }
+                break
             }
             // Create if a slot is free counting in-flight creations,
             // or evict an idle wrong-dims session to make room --
             // never wait for a matching session nobody can create.
-            var canCreate = vtPool.count + vtPoolCreating < 2
-            if !canCreate,
+            // Pool1 with a busy current-epoch session waits instead
+            // of creating a second one (serial ordering); retired
+            // busy sessions from before a seek do not count.
+            let liveCount = vtPool.filter { $0.epoch == poolEpoch }.count
+            var canCreate = liveCount + vtPoolCreating < poolCap
+            if !canCreate, !(vtPoolSerial
+                             && vtPool.contains(where: {
+                                 $0.busy && $0.epoch == poolEpoch })),
                let i = vtPool.firstIndex(where: { !$0.busy }) {
+                sessionsToEnd.append(vtPool[i].proc)
                 vtPool.remove(at: i)
                 canCreate = true
             }
             if canCreate { vtPoolCreating += 1 }
             genLock.unlock()
+            for proc in sessionsToEnd { endVTSession(proc) }
             if canCreate {
                 let proc = VTFrameProcessor()
                 do { try proc.startSession(configuration: config) } catch {
@@ -6386,28 +10356,56 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 genLock.lock()
                 vtPoolCreating -= 1
+                vtSessionRetirePending = false // fresh session starts
                 vtPoolNextID += 1
                 poolID = vtPoolNextID
                 vtPool.append((id: poolID, proc: proc, w: aw, h: ah,
-                               fmt: wanted, busy: true))
+                               fmt: wanted, busy: true, epoch: poolEpoch))
                 vtSessionFormat = wanted
                 genLock.unlock()
                 processor = proc
                 print("RyuMetal VT: low-latency interpolation session "
                       + "\(att.label) \(Player.fourCC(wanted))"
-                      + "\(hdr ? " HDR" : "") phases 0.25/0.5/0.75")
+                      + "\(hdr ? " HDR" : "") phases 0.25/0.5/0.75 exact-blend")
                 fflush(stdout)
                 break
             }
             vtPoolSem.wait()
         }
-        defer {
+        // Pool slot release, deferred past a process() timeout:
+        // the Task may still be using this processor after we
+        // return; marking it free then lets the next pair reuse
+        // it concurrently. On timeout the Task releases on finish.
+        let poolStateLock = NSLock()
+        var poolProcessFinished = false, poolReleaseDeferred = false
+        func releasePool() {
+            var retired: Any? = nil
             genLock.lock()
             if let i = vtPool.firstIndex(where: { $0.id == poolID }) {
-                vtPool[i].busy = false
+                if vtPool[i].epoch != genEpoch {
+                    // Seek retired this session while it was busy:
+                    // end it now that process() has finished, never
+                    // reuse pre-seek NE state.
+                    retired = vtPool[i].proc
+                    vtPool.remove(at: i)
+                } else {
+                    vtPool[i].busy = false
+                }
             }
             genLock.unlock()
+            if let retired {
+                endVTSession(retired)
+                DispatchQueue.main.async { [weak self] in
+                    self?.vtSessionResetCount += 1
+                }
+            }
             vtPoolSem.signal()
+        }
+        defer {
+            poolStateLock.lock()
+            let deferRelease = poolReleaseDeferred && !poolProcessFinished
+            poolStateLock.unlock()
+            if !deferRelease { releasePool() }
         }
         func inputBuffer(_ f: VideoFrame) -> CVPixelBuffer? {
             if wanted == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
@@ -6424,6 +10422,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let cacheKey = "\(f.pts)|\(f.generation)|\(f.width)x\(f.height)"
                     + "|\(aw)x\(ah)|\(cw)x\(ch)|\(f.pixelFormat)"
                     + "|\(f.fullRange)|\(f.isHDR)|\(f.isHLG)"
+                    + "|\(f.colorMatrix)"
                 genLock.lock()
                 let cached = vtInputCacheKey == cacheKey
                     ? vtInputCacheBuffer : nil
@@ -6473,7 +10472,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                         : "input conversion failed \(Player.fourCC(wanted))")
         }
         let prepMs = Date().timeIntervalSince(prepT0) * 1000
-        let phases: [Float] = [0.25, 0.5, 0.75]
+        let phases = Self.vtPhases
         var destinations: [CVPixelBuffer] = []
         for _ in phases {
             guard let pb = makeVTBuffer(width: aw, height: ah, format: wanted,
@@ -6518,10 +10517,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             do {
                 for try await _ in processor.process(parameters: parameters) {}
             } catch { processError = error }
+            poolStateLock.lock(); poolProcessFinished = true
+            let shouldRelease = poolReleaseDeferred
+            poolStateLock.unlock()
             sem.signal()
+            if shouldRelease { releasePool() }
         }
         if sem.wait(timeout: .now() + 2.0) == .timedOut {
-            return (nil, "process timed out \(aw)x\(ah)")
+            poolStateLock.lock()
+            if poolProcessFinished {
+                poolStateLock.unlock(); sem.wait() // finished at the line
+            } else {
+                poolReleaseDeferred = true // Task releases the slot
+                poolStateLock.unlock()
+                return (nil, "process timed out \(aw)x\(ah)")
+            }
         }
         if let processError {
             return (nil, "process failed \(aw)x\(ah): \(processError)")
@@ -6532,7 +10542,57 @@ final class Renderer: NSObject, MTKViewDelegate {
             : vtPrepMsAvg + (prepMs - vtPrepMsAvg) * 0.1
         vtProcessMsAvg = vtProcessMsAvg == 0 ? processMs
             : vtProcessMsAvg + (processMs - vtProcessMsAvg) * 0.1
+        // Level check gate: sample every 4th successful pair.
+        vtLevelPairCount += 1
+        let levelSampleDue = vtLevelPairCount % 4 == 1
+        if levelSampleDue { vtLevelSampleCount += 1 }
         genLock.unlock()
+        if levelSampleDue,
+           let prevMean = sampleNV12Mean(prevPB),
+           let nextMean = sampleNV12Mean(nextPB) {
+            // Gen mean over the 3 phases vs endpoint mean
+            // interpolated at the same phases (.25/.5/.75).
+            var genMean = [0.0, 0.0, 0.0]
+            var expected = [0.0, 0.0, 0.0]
+            var sampled = 0
+            for (i, phase) in phases.enumerated()
+            where i < destinations.count {
+                guard let m = sampleNV12Mean(destinations[i])
+                else { continue }
+                let a = Double(phase)
+                for c in 0..<3 {
+                    genMean[c] += m[c]
+                    expected[c] += prevMean[c] * (1 - a)
+                        + nextMean[c] * a
+                }
+                sampled += 1
+            }
+            if sampled > 0 {
+                genLock.lock()
+                let first = vtLevelSampleCount == 1
+                for c in 0..<3 {
+                    let g = genMean[c] / Double(sampled)
+                    let e = expected[c] / Double(sampled)
+                    if first {
+                        vtLevelGenMean[c] = g
+                        vtLevelExpectedMean[c] = e
+                        vtLevelDeltaMean[c] = g - e
+                    } else {
+                        vtLevelGenMean[c] += (g - vtLevelGenMean[c]) * 0.15
+                        vtLevelExpectedMean[c] +=
+                            (e - vtLevelExpectedMean[c]) * 0.15
+                        vtLevelDeltaMean[c] +=
+                            ((g - e) - vtLevelDeltaMean[c]) * 0.15
+                    }
+                }
+                genLock.unlock()
+            } else {
+                genLock.lock(); vtLevelSampleCount -= 1; genLock.unlock()
+            }
+        } else if levelSampleDue {
+            // Non-NV12 attempt (BGRA/P010): no level sample.
+            genLock.lock(); vtLevelSampleCount -= 1; genLock.unlock()
+        }
         // Padded canvas: crop generated phases back to content size.
         let cw = att.contentWidth > 0 ? att.contentWidth : aw
         let ch = att.contentHeight > 0 ? att.contentHeight : ah
@@ -6593,13 +10653,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         let timestepName = desc.inputDescriptionsByName.keys
             .first { $0.lowercased().contains("timestep") || $0.lowercased() == "t" }
         var results: [CVPixelBuffer] = []
-        for phase in [0.25, 0.5, 0.75] {
+        for phase in Self.rifePhases {
             var features: [String: MLFeatureValue] = [
                 imageInputs[0]: MLFeatureValue(pixelBuffer: prevPB),
                 imageInputs[1]: MLFeatureValue(pixelBuffer: nextPB),
             ]
             if let timestepName {
-                features[timestepName] = MLFeatureValue(double: phase)
+                features[timestepName] = MLFeatureValue(double: Double(phase))
             }
             do {
                 let provider = try MLDictionaryFeatureProvider(dictionary: features)
@@ -6654,8 +10714,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             tDesc.inputWidth = curIn.width; tDesc.inputHeight = curIn.height
             tDesc.outputWidth = outW; tDesc.outputHeight = outH
             tDesc.colorTextureFormat = .bgra8Unorm
-            tDesc.depthTextureFormat = .r32Float
-            tDesc.motionTextureFormat = .rg16Float
+            tDesc.depthTextureFormat = depthTexture.pixelFormat
+            tDesc.motionTextureFormat = motionTexture.pixelFormat
             tDesc.outputTextureFormat = .bgra8Unorm
             guard let created = tDesc.makeTemporalScaler(device: device) else {
                 genLogOnce("mfx-scaler", "RyuMetal MetalFX interp: temporal scaler creation failed, falling back to Flow")
@@ -6674,8 +10734,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             desc.inputWidth = curIn.width; desc.inputHeight = curIn.height
             desc.outputWidth = outW; desc.outputHeight = outH
             desc.colorTextureFormat = .bgra8Unorm
-            desc.depthTextureFormat = .r32Float
-            desc.motionTextureFormat = .rg16Float
+            desc.depthTextureFormat = depthTexture.pixelFormat
+            desc.motionTextureFormat = motionTexture.pixelFormat
             desc.outputTextureFormat = .bgra8Unorm
             guard let created = desc.makeFrameInterpolator(device: device) else {
                 genLogOnce("mfx-create", "RyuMetal MetalFX interp: creation failed, falling back to Flow")
@@ -6772,6 +10832,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
         let ms = Date().timeIntervalSince(t0) * 1000
+        // Seek warmup ordered-pair completion (Flow path).
+        genLock.lock()
+        if pair.0 > seekWarmupLastCompletedPTS {
+            seekWarmupCompletedPairs += 1
+            seekWarmupLastCompletedPTS = pair.0
+        }
+        genLock.unlock()
         flowLock.lock()
         flowCache[flowKey(pair)] = (texture: texture, cut: cut)
         flowComputingKeys.remove(flowKey(pair))
@@ -6983,26 +11050,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         nextTexture = nil; nextYTexture = nil; nextUVTexture = nil
         curCVTextures = []; nextCVTextures = []
         if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
-        hdrOutTexture = nil; hdrNextTexture = nil; interpTexture = nil
-        upscaledCurTexture = nil; upscaledNextTexture = nil
-        upscaledCurPTS = -1; upscaledNextPTS = -1; upscaledCacheKey = ""
-        chromaCurTexture = nil; chromaNextTexture = nil
-        chromaCurPTS = -1; chromaNextPTS = -1; warpTexture = nil
-        rootPathActive = false
+        hdrOutTexture = nil; hdrNextTexture = nil
         tonemappedCurPTS = -1; tonemappedNextPTS = -1
         sdrConvertedCurPTS = -1; sdrConvertedNextPTS = -1
         cachedFrameTexture = nil; cachedFrameKey = nil
         cacheCandidateKey = nil; cacheCandidateCount = 0
-        flowReadyPair = nil; flowTexture = nil; pairCut = false
-        genLock.lock(); genCache.removeAll(); genEpoch += 1; genLock.unlock()
-        clearVTSRCache(resetCounters: false)
-        genUpscaledTextures = [nil, nil, nil]; genUpscaledKey = ""
-        metalFXEncodedPair = nil
-        flowLock.lock(); flowCache.removeAll(); flowLock.unlock()
-        lastAlphaPair = nil; lastAlpha = -1
-        adaptiveHighSince = nil; adaptiveLowSince = nil // seek hold time must not count as sustained GPU load/headroom
-        governorHighAccum = 0; governorLowAccum = 0 // governor level kept, evidence restarts
-        needsTemporalReset = true
+        rootPathActive = false
+        // Central transition reset: fresh VT + VT-SR sessions,
+        // every EMA reseeded, ALL scaler histories destroyed +
+        // jitter restarted + Spatial scaler-warmup hold, gen
+        // presentation held to Blend/real for the first ordered
+        // pairs. Seek/open/track (track switch bumps the seek
+        // generation) all land here; no duplicate reset list to
+        // drift from the scaler/Smooth/template switches.
+        resetTemporalStateForTransition(warmup: true)
         awaitingCompleteFrame = true
         forcePresentAfterSeek = true
     }
@@ -7019,7 +11080,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             targetPeak = Float(min(10000, max(100, lin * 10000)))
         }
         if updateSmoothing, let cf = frame, cf.pts != lastDOVIPTS {
+            let seedFromFirst = lastDOVIPTS < 0 // seek/open: no pre-seek EMA
             lastDOVIPTS = cf.pts
+            if seedFromFirst {
+                smoothedPeak = targetPeak
+                smoothedTrim = (slope: dovi.trimSlope,
+                                offset: dovi.trimOffset,
+                                power: dovi.trimPower)
+            }
             let a: Float = 0.35
             smoothedPeak += (targetPeak - smoothedPeak) * a
             smoothedTrim.slope += (dovi.trimSlope - smoothedTrim.slope) * a
@@ -7486,6 +11554,1036 @@ final class Renderer: NSObject, MTKViewDelegate {
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.endEncoding()
     }
+    // Fused planar(+VT-match quantize)+chroma (2026-12-28
+    // Temporal peak, zero-loss claim verified in code): the
+    // chain was quantize P010->r8/rg8 scratch (match only),
+    // planar YUV->bgra8 base, chroma tile bgra8->bgra8 -- two
+    // or three native passes, each writing+reading a full
+    // native texture. This kernel does the identical math in
+    // one pass and writes BOTH outputs the chain produced:
+    // base = bgra8-quantized planar RGB (rint to nearest code,
+    // the unorm write rounding; exact .5-code ties are the
+    // only possible <=1-code difference), chroma = guided
+    // chroma from YCbCr of that same quantized RGB, identical
+    // weights/formulas to makeChromaPipeline. Match variant
+    // quantizes Y/UV codes in-register with the exact
+    // vtMatchQuantize hash/seed/salts/range formulas, then
+    // planar-converts as limited 8-bit source matrix, exactly
+    // as vtMatchedBase did via scratch planes. Callers only
+    // encode it when base AND chroma (or matched base alone
+    // at amt0) both need encoding; partial cache hits keep
+    // the old passes (counted fallback), so no cached texture
+    // is ever rewritten or read stale.
+    func makePlanarChromaPipeline() {
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct PlanarChromaUniforms { float codeMax; float yOffset;
+            float yScale; float cbcrOffset; float cbcrScale;
+            float rCr; float gCb; float gCr; float bCb;
+            float chromaAmt; int fullRange; };
+        constant bool vtMatchFC [[function_constant(0)]];
+        constant bool writeChromaFC [[function_constant(1)]];
+        static uint pcHash(uint x, uint y, uint seed) {
+            uint h = x * 0x9E3779B1u ^ y * 0x85EBCA6Bu ^ seed;
+            h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+            return h & 0xFFu;
+        }
+        // vtMatchQuantize for one texel: P010 codes -> NV12
+        // normalized codes, exact hash/seed/salts/range math.
+        static float2 pcQuantize(float2 v16, uint2 gid, bool chroma,
+                                 int fullRange) {
+            float2 limited16;
+            if (fullRange == 0) {
+                limited16 = v16;
+            } else if (chroma) {
+                limited16 = 32768.0
+                    + (v16 - 32768.0) * (224.0 / 255.0);
+            } else {
+                limited16 = 4096.0 + v16 * (219.0 / 255.0);
+            }
+            uint seed = 0x27D4EB2Fu;
+            uint salt0 = chroma ? 0x9E3779B9u : 0u;
+            float thr0 = float(pcHash(gid.x, gid.y, seed ^ salt0));
+            float thr1 = float(pcHash(gid.x, gid.y,
+                                      seed ^ 0x85EBCA6Bu));
+            return clamp(floor((limited16
+                                + float2(thr0, thr1)) / 256.0),
+                         0.0, 255.0) / 255.0;
+        }
+        // planarSDRToBGRA for one texel, bgra8-quantized. UV taps
+        // come from the threadgroup uvTile (10x10, origin
+        // groupPos*8-1, filled once per group in the kernel):
+        // each UV texel was pcQuantize'd up to 16x per tile
+        // (4 bilinear taps x the 2x2 luma block sharing it,
+        // times halo overlap). Tile values are the identical
+        // pcQuantize/raw reads at the identical coordinates, so
+        // the math below is unchanged.
+        static half3 pcPlanarRGB(texture2d<float, access::read> yTex,
+                                 texture2d<float, access::read> uvTex,
+                                 constant PlanarChromaUniforms &u,
+                                 uint2 gid,
+                                 threadgroup float2 *uvTile,
+                                 int2 uvTileOrigin) {
+            float yNorm;
+            if (vtMatchFC) {
+                yNorm = pcQuantize(yTex.read(gid).rg * 65535.0,
+                                   gid, false, u.fullRange).x;
+            } else {
+                yNorm = yTex.read(gid).r;
+            }
+            half y = half((yNorm * u.codeMax - u.yOffset) * u.yScale);
+            float2 uvPos = clamp((float2(gid) + 0.5) * 0.5 - 0.5,
+                                 float2(0.0),
+                                 float2(uvTex.get_width() - 1,
+                                        uvTex.get_height() - 1));
+            uint2 p0 = uint2(uvPos);
+            uint2 p1 = min(p0 + 1, uint2(uvTex.get_width() - 1,
+                                         uvTex.get_height() - 1));
+            float2 f = uvPos - float2(p0);
+            // Tile index clamp is a no-op for half-res UV (tap
+            // coords land in [origin, origin+9] by construction,
+            // edges included); it only guards a non-half-res UV
+            // plane from an out-of-bounds threadgroup read.
+            int2 t0 = clamp(int2(p0) - uvTileOrigin, int2(0), int2(9));
+            int2 t1 = clamp(int2(p1) - uvTileOrigin, int2(0), int2(9));
+            float2 uv00 = uvTile[t0.y * 10 + t0.x];
+            float2 uv10 = uvTile[t0.y * 10 + t1.x];
+            float2 uv01 = uvTile[t1.y * 10 + t0.x];
+            float2 uv11 = uvTile[t1.y * 10 + t1.x];
+            half2 cbcr = mix(mix(half2(uv00), half2(uv10), half(f.x)),
+                             mix(half2(uv01), half2(uv11), half(f.x)),
+                             half(f.y));
+            cbcr = (cbcr * half(u.codeMax) - half(u.cbcrOffset))
+                   * half(u.cbcrScale);
+            half3 rgb = half3(y + half(u.rCr) * cbcr.y,
+                              y + half(u.gCb) * cbcr.x
+                                  + half(u.gCr) * cbcr.y,
+                              y + half(u.bCb) * cbcr.x);
+            // The bgra8 intermediate the chroma pass used to
+            // read: saturate + round to nearest code.
+            return half3(rint(float3(saturate(rgb)) * 255.0) / 255.0);
+        }
+        static half3 pcToYCbCr(half3 rgb) {
+            half y = dot(rgb, half3(0.2126h, 0.7152h, 0.0722h));
+            return half3(y, (rgb.b - y) * 0.5389h,
+                         (rgb.r - y) * 0.6350h);
+        }
+        kernel void planarChroma(
+                texture2d<float, access::read> yTex [[texture(0)]],
+                texture2d<float, access::read> uvTex [[texture(1)]],
+                texture2d<float, access::write> baseTex [[texture(2)]],
+                texture2d<float, access::write> chromaTex [[texture(3)]],
+                constant PlanarChromaUniforms &u [[buffer(0)]],
+                uint2 groupPos [[threadgroup_position_in_grid]],
+                uint2 localPos [[thread_position_in_threadgroup]]) {
+            uint2 gid = groupPos * 16 + localPos;
+            bool inBounds = gid.x < baseTex.get_width()
+                && gid.y < baseTex.get_height();
+            uint tid = localPos.y * 16 + localPos.x;
+            // UV tile once per threadgroup (see pcPlanarRGB):
+            // 16x16 luma (+1 halo for the chroma tile) taps UV
+            // coords groupPos*8-1 .. groupPos*8+8 per axis.
+            // Edge coords clamp to the UV plane exactly as the
+            // per-texel taps clamped uvPos/p1, and pcQuantize
+            // still hashes the clamped coordinate, so values
+            // are identical. Every thread reaches the barrier
+            // (dispatchThreadgroups), incl. edge groups.
+            threadgroup float2 uvTile[10 * 10];
+            int2 uvTileOrigin = int2(groupPos) * 8 - 1;
+            if (tid < 10 * 10) {
+                int2 coord = uvTileOrigin
+                    + int2(int(tid % 10), int(tid / 10));
+                uint2 g = uint2(clamp(coord, int2(0),
+                    int2(uvTex.get_width() - 1,
+                         uvTex.get_height() - 1)));
+                uvTile[tid] = vtMatchFC
+                    ? pcQuantize(uvTex.read(g).rg * 65535.0,
+                                 g, true, u.fullRange)
+                    : uvTex.read(g).rg;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!writeChromaFC) {
+                // Match quantize+planar only (amt0): centre
+                // texel from the shared UV tile, no RGB tile.
+                if (inBounds)
+                    baseTex.write(float4(float3(pcPlanarRGB(
+                        yTex, uvTex, u, gid, uvTile,
+                        uvTileOrigin)), 1.0), gid);
+                return;
+            }
+            // Tile of quantized planar RGB (centre+halo, edge
+            // clamped exactly as the chroma tile clamped its
+            // bgra8 reads); YCbCr derived per neighbour with
+            // the identical toYCbCr math.
+            threadgroup half4 tile[18 * 18];
+            int2 tileOrigin = int2(groupPos) * 16 - 1;
+            int2 maxCoord = int2(baseTex.get_width() - 1,
+                                 baseTex.get_height() - 1);
+            for (uint i = tid; i < 18 * 18; i += 256) {
+                int2 coord = tileOrigin
+                    + int2(int(i % 18), int(i / 18));
+                uint2 g = uint2(clamp(coord, int2(0), maxCoord));
+                tile[i] = half4(pcPlanarRGB(yTex, uvTex, u, g,
+                                            uvTile, uvTileOrigin),
+                                1.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!inBounds) return;
+            uint cx = localPos.x + 1, cy = localPos.y + 1;
+            half3 centerRGB = tile[cy * 18 + cx].rgb;
+            baseTex.write(float4(float3(centerRGB), 1.0), gid);
+            half3 center = pcToYCbCr(centerRGB);
+            half2 chromaSum = half2(0.0h);
+            half weightSum = 0.0h;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    half3 n = pcToYCbCr(
+                        tile[(int(cy) + dy) * 18
+                             + (int(cx) + dx)].rgb);
+                    half lumaDiff = n.x - center.x;
+                    half w = (dx == 0 && dy == 0) ? 1.0h
+                        : exp2(-lumaDiff * lumaDiff * 577.078h)
+                          * (dx == 0 || dy == 0 ? 0.7h : 0.5h);
+                    chromaSum += n.yz * w;
+                    weightSum += w;
+                }
+            }
+            half2 guided = chromaSum / max(weightSum, 0.00001h);
+            half2 sharpChroma = center.yz
+                + (center.yz - guided) * 1.6h * half(u.chromaAmt);
+            half y = center.x;
+            half3 rgb = half3(y + 1.5748h * sharpChroma.y,
+                              y - 0.1873h * sharpChroma.x
+                                  - 0.4681h * sharpChroma.y,
+                              y + 1.8556h * sharpChroma.x);
+            rgb = saturate(rgb);
+            chromaTex.write(float4(half4(rgb, 1.0h)), gid);
+        }
+        """
+        guard let lib = try? device.makeLibrary(source: src,
+                                                options: nil)
+        else {
+            print("RyuMetal planar+chroma fused pipeline unavailable; two-pass fallback")
+            fflush(stdout)
+            return
+        }
+        for match in [false, true] {
+            for chroma in [false, true] {
+                if !match && !chroma { continue } // planar alone
+                let fc = MTLFunctionConstantValues()
+                var matchFlag = match
+                var chromaFlag = chroma
+                fc.setConstantValue(&matchFlag, type: .bool, index: 0)
+                fc.setConstantValue(&chromaFlag, type: .bool, index: 1)
+                guard let fn = try? lib.makeFunction(
+                        name: "planarChroma", constantValues: fc),
+                      let pipe = try? device
+                        .makeComputePipelineState(function: fn)
+                else { continue }
+                switch (match, chroma) {
+                case (false, true): planarChromaPipeline = pipe
+                case (true, true): planarChromaMatchPipeline = pipe
+                case (true, false): planarMatchPipeline = pipe
+                default: break
+                }
+            }
+        }
+        if planarChromaPipeline == nil
+            || planarChromaMatchPipeline == nil
+            || planarMatchPipeline == nil {
+            print("RyuMetal planar+chroma fused variant missing; counted two-pass fallback")
+            fflush(stdout)
+        }
+    }
+    // Encode the fused kernel. match=true: y/uv are P010
+    // planes, quantize in-register, planar as limited 8-bit
+    // source matrix (frame supplies matrix + original range).
+    // match=false: y/uv are the source planes, frame as-is.
+    // amt>0 writes base+chroma; amt==0 (match only) base only.
+    // False = pipeline/encoder unavailable, caller falls back
+    // to the existing passes unchanged (counted there).
+    func encodePlanarChroma(cmd: MTLCommandBuffer, y: MTLTexture,
+                            uv: MTLTexture, baseOut: MTLTexture,
+                            chromaOut: MTLTexture?,
+                            frame: VideoFrame, amt: Float,
+                            match: Bool) -> Bool {
+        let pipeline = match
+            ? (amt > 0 ? planarChromaMatchPipeline
+                       : planarMatchPipeline)
+            : (amt > 0 ? planarChromaPipeline : nil)
+        guard let pipeline, amt > 0 || match,
+              baseOut.width == y.width, baseOut.height == y.height,
+              baseOut.pixelFormat == .bgra8Unorm,
+              amt <= 0 || (chromaOut?.width == y.width
+                           && chromaOut?.height == y.height
+                           && chromaOut?.pixelFormat == .bgra8Unorm),
+              let enc = cmd.makeComputeCommandEncoder()
+        else { return false }
+        // Uniforms mirror encodeSDRPlanar exactly (keep in
+        // sync); match converts as limited 8-bit, source matrix.
+        var gf = frame
+        if match {
+            gf.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            gf.fullRange = false
+        }
+        let tenBit = gf.pixelFormat
+                == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || gf.pixelFormat
+                == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        struct PlanarChromaUniforms {
+            var codeMax: Float; var yOffset: Float; var yScale: Float
+            var cbcrOffset: Float; var cbcrScale: Float
+            var rCr: Float; var gCb: Float; var gCr: Float
+            var bCb: Float; var chromaAmt: Float; var fullRange: Int32
+        }
+        let codeMax: Float = tenBit ? 1023 : 255
+        var u = PlanarChromaUniforms(
+            codeMax: codeMax, yOffset: 0, yScale: 0, cbcrOffset: 0,
+            cbcrScale: 0, rCr: 0, gCb: 0, gCr: 0, bCb: 0,
+            chromaAmt: amt, fullRange: frame.fullRange ? 1 : 0)
+        if gf.fullRange {
+            u.yOffset = 0; u.yScale = 1 / codeMax
+            u.cbcrOffset = tenBit ? 512 : 128
+            u.cbcrScale = 1 / codeMax
+        } else {
+            u.yOffset = tenBit ? 64 : 16
+            u.yScale = 1 / (tenBit ? 876 : 219)
+            u.cbcrOffset = tenBit ? 512 : 128
+            u.cbcrScale = 1 / (tenBit ? 896 : 224)
+        }
+        switch gf.colorMatrix {
+        case 2: u.rCr = 1.4746; u.gCb = -0.16455; u.gCr = -0.57135; u.bCb = 1.8814
+        case 0: u.rCr = 1.402; u.gCb = -0.344136; u.gCr = -0.714136; u.bCb = 1.772
+        default: u.rCr = 1.5748; u.gCb = -0.187324; u.gCr = -0.468124; u.bCb = 1.8556
+        }
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(y, index: 0); enc.setTexture(uv, index: 1)
+        enc.setTexture(baseOut, index: 2)
+        enc.setTexture(chromaOut ?? baseOut, index: 3)
+        enc.setBytes(&u, length: MemoryLayout<PlanarChromaUniforms>.size,
+                     index: 0)
+        // Threadgroups (not dispatchThreads): tile barrier
+        // needs every thread in the group, incl. edge groups.
+        enc.dispatchThreadgroups(
+            MTLSize(width: (y.width + 15) / 16,
+                    height: (y.height + 15) / 16, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16,
+                                           depth: 1))
+        enc.endEncoding()
+        planarChromaFusedCount += 1
+        if amt > 0 {
+            chromaTileEncodeCount += 1
+            chromaEncodeCount += 1
+        }
+        if match {
+            vtMatchFusedCount += 1
+            vtMatchQuantizeCount += 1
+        }
+        return true
+    }
+    // Pre-populate base+chroma caches with ONE fused encode
+    // when both need encoding for this PTS; existing
+    // baseFor/vtMatchedBase/chromaCached then hit the caches
+    // unchanged. Both-hit = no work, no count. Partial hit =
+    // counted fallback, old passes run (never rewrite a
+    // cached texture, never read a stale one). Root cur/next
+    // and upcoming precompute share this; Smooth Off/old path
+    // base is produced by the generic old-path segment before
+    // the scaler decision, and RIFE/HDR have no planar+chroma
+    // pair -- those are the labelled exemptions.
+    func tryFusedRealBaseChroma(cmd: MTLCommandBuffer,
+                                frame: VideoFrame,
+                                y: MTLTexture, uv: MTLTexture,
+                                next: Bool, upcoming: Bool,
+                                amt: Float) -> Bool {
+        guard frame.planarSDR, !frame.isHDR,
+              y.width == frame.width, y.height == frame.height
+        else { return false }
+        let tenBit = frame.pixelFormat
+                == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || frame.pixelFormat
+                == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let match = vtMatchEnabled && smoothMode == .vt && tenBit
+        // Cross-slot carry, before anything encodes: a frame
+        // prepared as next is now cur (or v.v.), so swap its
+        // base/chroma into the requested slot NOW. The swaps in
+        // vtMatchedBase/chromaCached/baseFor run too late on
+        // the root path -- tryFused(next) encodes into the
+        // next slots first and clobbers the carried frame,
+        // forcing a full cur re-encode every pair. Upcoming
+        // precompute uses its own slots and never swaps cur/next.
+        if !upcoming {
+            if match {
+                if (next && vtMatchCurPTS == frame.pts
+                        && vtMatchNextPTS != frame.pts)
+                    || (!next && vtMatchNextPTS == frame.pts
+                        && vtMatchCurPTS != frame.pts) {
+                    swap(&vtMatchCurTexture, &vtMatchNextTexture)
+                    swap(&vtMatchCurPTS, &vtMatchNextPTS)
+                }
+            } else if (next && sdrConvertedCurPTS == frame.pts
+                        && sdrConvertedNextPTS != frame.pts)
+                    || (!next && sdrConvertedNextPTS == frame.pts
+                        && sdrConvertedCurPTS != frame.pts) {
+                swap(&hdrOutTexture, &hdrNextTexture)
+                swap(&sdrConvertedCurPTS, &sdrConvertedNextPTS)
+            }
+            if amt > 0,
+               (next && chromaCurPTS == frame.pts
+                    && chromaNextPTS != frame.pts)
+                || (!next && chromaNextPTS == frame.pts
+                    && chromaCurPTS != frame.pts) {
+                swap(&chromaCurTexture, &chromaNextTexture)
+                swap(&chromaCurPTS, &chromaNextPTS)
+            }
+        }
+        // Raw planar alone (amt0, no match) is already one pass.
+        guard amt > 0 || match else { return false }
+        func texOK(_ t: MTLTexture?) -> Bool {
+            t?.width == frame.width && t?.height == frame.height
+                && t?.pixelFormat == .bgra8Unorm
+        }
+        let baseHit: Bool
+        let chromaHit: Bool
+        if upcoming {
+            baseHit = upcomingBasePTS == frame.pts
+                && upcomingBaseMatched == match
+                && texOK(upcomingBaseTexture)
+            chromaHit = amt > 0
+                && ((upcomingChromaPTS == frame.pts
+                    && upcomingChromaAmt == amt
+                    && texOK(upcomingChromaTexture))
+                || (chromaCurPTS == frame.pts
+                    && texOK(chromaCurTexture))
+                || (chromaNextPTS == frame.pts
+                    && texOK(chromaNextTexture)))
+        } else {
+            let upcomingBaseHit = upcomingValid(frame)
+                && upcomingBasePTS == frame.pts
+                && upcomingBaseMatched == match
+                && texOK(upcomingBaseTexture)
+            if match {
+                baseHit = upcomingBaseHit
+                    || (vtMatchCurPTS == frame.pts
+                        && texOK(vtMatchCurTexture))
+                    || (vtMatchNextPTS == frame.pts
+                        && texOK(vtMatchNextTexture))
+            } else {
+                baseHit = upcomingBaseHit
+                    || (next
+                        ? (sdrConvertedNextPTS == frame.pts
+                           && texOK(hdrNextTexture))
+                        : (sdrConvertedCurPTS == frame.pts
+                           && texOK(hdrOutTexture)))
+            }
+            chromaHit = amt > 0
+                && ((upcomingValid(frame)
+                    && upcomingChromaPTS == frame.pts
+                    && upcomingChromaAmt == amt
+                    && texOK(upcomingChromaTexture))
+                || (chromaCurPTS == frame.pts
+                    && texOK(chromaCurTexture))
+                || (chromaNextPTS == frame.pts
+                    && texOK(chromaNextTexture)))
+        }
+        if baseHit && (amt <= 0 || chromaHit) {
+            return false // no work due
+        }
+        if baseHit || chromaHit {
+            planarChromaFallbackCount += 1 // partial cache
+            return false
+        }
+        // Local slots first: vars/PTS markers only move after
+        // a successful encode, so a failure cannot leave a
+        // marker pointing at an unwritten texture.
+        var baseSlot: MTLTexture? = upcoming ? upcomingBaseTexture
+            : match ? (next ? vtMatchNextTexture : vtMatchCurTexture)
+            : (next ? hdrNextTexture : hdrOutTexture)
+        if !texOK(baseSlot) {
+            baseSlot = makeBGRAtexture(width: frame.width,
+                                       height: frame.height)
+        }
+        var chromaSlot: MTLTexture? = upcoming
+            ? upcomingChromaTexture
+            : (next ? chromaNextTexture : chromaCurTexture)
+        if amt > 0, !texOK(chromaSlot) {
+            chromaSlot = makeBGRAtexture(width: frame.width,
+                                         height: frame.height)
+        }
+        guard let baseSlot, amt <= 0 || chromaSlot != nil else {
+            planarChromaFallbackCount += 1
+            return false
+        }
+        var encoded = false
+        // VT input NV12 reuse first (match only): exact
+        // native-size GPU-prepped buffer for this PTS, still
+        // cached. Lookahead usually holds a far-future frame,
+        // so steady-state misses are expected and counted;
+        // the fused quantize below is the same saving.
+        if match {
+            let expectedKey = "\(frame.pts)|\(frame.generation)"
+                + "|\(frame.width)x\(frame.height)"
+                + "|\(frame.width)x\(frame.height)"
+                + "|\(frame.width)x\(frame.height)"
+                + "|\(frame.pixelFormat)|\(frame.fullRange)"
+                + "|\(frame.isHDR)|\(frame.isHLG)"
+                + "|\(frame.colorMatrix)"
+            genLock.lock()
+            let cachedPB = vtInputCacheKey == expectedKey
+                && vtPrepSource == "GPU" ? vtInputCacheBuffer : nil
+            genLock.unlock()
+            var reused = false
+            if let pb = cachedPB,
+               CVPixelBufferGetPixelFormatType(pb)
+                   == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+               CVPixelBufferGetWidth(pb) == frame.width,
+               CVPixelBufferGetHeight(pb) == frame.height,
+               CVPixelBufferGetPlaneCount(pb) >= 2,
+               let (yRef, nvY) = makeCVTexture(
+                   pb, plane: 0, format: .r8Unorm,
+                   width: frame.width, height: frame.height),
+               let (uvRef, nvUV) = makeCVTexture(
+                   pb, plane: 1, format: .rg8Unorm,
+                   width: (frame.width + 1) / 2,
+                   height: (frame.height + 1) / 2) {
+                var gf = frame
+                gf.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                gf.fullRange = false
+                reused = encodePlanarChroma(
+                    cmd: cmd, y: nvY, uv: nvUV, baseOut: baseSlot,
+                    chromaOut: chromaSlot, frame: gf, amt: amt,
+                    match: false)
+                if reused {
+                    cmd.addCompletedHandler { _ in
+                        _ = yRef; _ = uvRef; _ = pb
+                    }
+                    vtMatchNV12ReuseCount += 1
+                }
+            }
+            if !reused { vtMatchNV12ReuseMissCount += 1 }
+            encoded = reused
+        }
+        if !encoded {
+            encoded = encodePlanarChroma(
+                cmd: cmd, y: y, uv: uv, baseOut: baseSlot,
+                chromaOut: chromaSlot, frame: frame, amt: amt,
+                match: match)
+        }
+        guard encoded else {
+            planarChromaFallbackCount += 1
+            return false
+        }
+        if upcoming {
+            upcomingBaseTexture = baseSlot
+            upcomingBasePTS = frame.pts
+            upcomingBaseMatched = match
+            if amt > 0 {
+                upcomingChromaTexture = chromaSlot
+                upcomingChromaPTS = frame.pts
+                upcomingChromaAmt = amt
+            }
+        } else if match {
+            if next {
+                vtMatchNextTexture = baseSlot
+                vtMatchNextPTS = frame.pts
+            } else {
+                vtMatchCurTexture = baseSlot
+                vtMatchCurPTS = frame.pts
+            }
+            if amt > 0 {
+                if next {
+                    chromaNextTexture = chromaSlot
+                    chromaNextPTS = frame.pts
+                } else {
+                    chromaCurTexture = chromaSlot
+                    chromaCurPTS = frame.pts
+                }
+            }
+        } else {
+            if next {
+                hdrNextTexture = baseSlot
+                sdrConvertedNextPTS = frame.pts
+                chromaNextTexture = chromaSlot
+                chromaNextPTS = frame.pts
+            } else {
+                hdrOutTexture = baseSlot
+                sdrConvertedCurPTS = frame.pts
+                chromaCurTexture = chromaSlot
+                chromaCurPTS = frame.pts
+            }
+        }
+        return true
+    }
+    // VT conversion match quantizer: P010 10-bit planes -> 8-bit
+    // NV12 codes with the EXACT hash/seed/salts/range formulas
+    // the VT input conversion uses (makeGPUNV12Buffer vtNV12
+    // kernel + CPU dithered8: static seed 0x27D4EB2F, Y salt 0,
+    // Cb salt 0x9E3779B9, Cr salt 0x85EBCA6B, full-range
+    // compressed into limited). Native size, texel-exact reads
+    // (no resampling: VT input at native size is also texel-
+    // exact bilinear identity). The quantized planes then go
+    // through encodeSDRPlanar as limited 8-bit with the source
+    // matrix -- byte-for-byte the gen phase conversion.
+    func makeVTMatchPipeline() {
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VTMatchUniforms { int fullRange; int chroma; };
+        static uint vtMatchHash(uint x, uint y, uint seed) {
+            uint h = x * 0x9E3779B1u ^ y * 0x85EBCA6Bu ^ seed;
+            h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+            return h & 0xFFu;
+        }
+        kernel void vtMatchQuantize(
+                texture2d<float, access::read> srcTex [[texture(0)]],
+                texture2d<float, access::write> dstTex [[texture(1)]],
+                constant VTMatchUniforms &u [[buffer(0)]],
+                uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= dstTex.get_width()
+                || gid.y >= dstTex.get_height()) return;
+            float2 v16 = srcTex.read(gid).rg * 65535.0;
+            float2 limited16;
+            if (u.fullRange == 0) {
+                limited16 = v16;
+            } else if (u.chroma != 0) {
+                limited16 = 32768.0
+                    + (v16 - 32768.0) * (224.0 / 255.0);
+            } else {
+                limited16 = 4096.0 + v16 * (219.0 / 255.0);
+            }
+            uint seed = 0x27D4EB2Fu;
+            uint salt0 = u.chroma != 0 ? 0x9E3779B9u : 0u;
+            float thr0 = float(vtMatchHash(gid.x, gid.y,
+                                           seed ^ salt0));
+            float thr1 = float(vtMatchHash(gid.x, gid.y,
+                                           seed ^ 0x85EBCA6Bu));
+            float2 out = clamp(floor((limited16
+                                      + float2(thr0, thr1)) / 256.0),
+                               0.0, 255.0) / 255.0;
+            dstTex.write(float4(out.x, out.y, 0.0, 1.0), gid);
+        }
+        """
+        if let lib = try? device.makeLibrary(source: src, options: nil),
+           let fn = lib.makeFunction(name: "vtMatchQuantize") {
+            vtMatchPipeline = try? device.makeComputePipelineState(
+                function: fn)
+        }
+        if vtMatchPipeline == nil {
+            print("RyuMetal VT match: quantize pipeline unavailable, raw real base")
+            fflush(stdout)
+        }
+    }
+    // Matched real base for one frame, cached per PTS in cur/next
+    // slots (swap when next becomes cur, like chromaCached):
+    // quantize P010 planes to NV12 8-bit, convert back with the
+    // gen-identical limited planar kernel. nil = unavailable,
+    // caller keeps the raw base (counted fallback, never stall).
+    func vtMatchedBase(cmd: MTLCommandBuffer, frame: VideoFrame,
+                       y: MTLTexture, uv: MTLTexture,
+                       next: Bool, upcoming: Bool = false) -> MTLTexture? {
+        if upcoming, upcomingValid(frame), upcomingBasePTS == frame.pts, upcomingBaseMatched,
+           let t = upcomingBaseTexture,
+           t.width == frame.width, t.height == frame.height {
+            vtMatchHitCount += 1
+            return t
+        }
+        if next, vtMatchCurPTS == frame.pts, let t = vtMatchCurTexture {
+            swap(&vtMatchCurTexture, &vtMatchNextTexture)
+            swap(&vtMatchCurPTS, &vtMatchNextPTS)
+            vtMatchHitCount += 1
+            return t
+        }
+        if !next, vtMatchNextPTS == frame.pts,
+           let t = vtMatchNextTexture {
+            swap(&vtMatchCurTexture, &vtMatchNextTexture)
+            swap(&vtMatchCurPTS, &vtMatchNextPTS)
+            vtMatchHitCount += 1
+            return t
+        }
+        if next, vtMatchNextPTS == frame.pts,
+           let t = vtMatchNextTexture,
+           t.width == frame.width, t.height == frame.height {
+            vtMatchHitCount += 1
+            return t
+        }
+        if !next, vtMatchCurPTS == frame.pts,
+           let t = vtMatchCurTexture,
+           t.width == frame.width, t.height == frame.height {
+            vtMatchHitCount += 1
+            return t
+        }
+        guard let vtMatchPipeline, sdrPlanarPipeline != nil else {
+            vtMatchFallbackCount += 1
+            return nil
+        }
+        ensureTexture(&vtMatchYScratch, format: .r8Unorm,
+                      width: frame.width, height: frame.height)
+        ensureTexture(&vtMatchUVScratch, format: .rg8Unorm,
+                      width: (frame.width + 1) / 2,
+                      height: (frame.height + 1) / 2)
+        var slot: MTLTexture? = upcoming ? upcomingBaseTexture
+            : next ? vtMatchNextTexture : vtMatchCurTexture
+        if slot == nil || slot!.width != frame.width
+            || slot!.height != frame.height {
+            slot = makeBGRAtexture(width: frame.width,
+                                   height: frame.height)
+        }
+        guard let yScratch = vtMatchYScratch,
+              let uvScratch = vtMatchUVScratch, let slot,
+              let enc = cmd.makeComputeCommandEncoder() else {
+            vtMatchFallbackCount += 1
+            return nil
+        }
+        struct VTMatchUniforms { var fullRange: Int32; var chroma: Int32 }
+        enc.setComputePipelineState(vtMatchPipeline)
+        var yU = VTMatchUniforms(fullRange: frame.fullRange ? 1 : 0,
+                                 chroma: 0)
+        enc.setTexture(y, index: 0)
+        enc.setTexture(yScratch, index: 1)
+        enc.setBytes(&yU, length: MemoryLayout<VTMatchUniforms>.size,
+                     index: 0)
+        enc.dispatchThreads(
+            MTLSize(width: frame.width, height: frame.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16,
+                                           depth: 1))
+        var uvU = VTMatchUniforms(fullRange: frame.fullRange ? 1 : 0,
+                                  chroma: 1)
+        enc.setTexture(uv, index: 0)
+        enc.setTexture(uvScratch, index: 1)
+        enc.setBytes(&uvU, length: MemoryLayout<VTMatchUniforms>.size,
+                     index: 0)
+        enc.dispatchThreads(
+            MTLSize(width: (frame.width + 1) / 2,
+                    height: (frame.height + 1) / 2, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16,
+                                           depth: 1))
+        enc.endEncoding()
+        // Gen-identical conversion: limited 8-bit, source matrix
+        // (convertSDRBuffer forceLimited with frame = c).
+        var gf = frame
+        gf.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        gf.fullRange = false
+        encodeSDRPlanar(cmd, y: yScratch, uv: uvScratch,
+                        out: slot, frame: gf)
+        vtMatchQuantizeCount += 1
+        if upcoming {
+            upcomingBaseTexture = slot; upcomingBasePTS = frame.pts
+            upcomingBaseMatched = true
+        } else if next {
+            vtMatchNextTexture = slot; vtMatchNextPTS = frame.pts
+        } else {
+            vtMatchCurTexture = slot; vtMatchCurPTS = frame.pts
+        }
+        return slot
+    }
+
+    // VT gen stabilise kernels + encoders (see vtStabStrength
+    // comment for the root/design). Two native-res kernels with
+    // identical stabilise math/gates/history semantics:
+    //  - vtBlendStabilize (root SDR slot build, the normal path):
+    //    exact-alpha VT phase blend + stabilise in ONE pass --
+    //    inputs are the two phase endpoints, the real cur/next
+    //    endpoints (chroma'd when chroma pre-blend ran, raw
+    //    otherwise) and the EMA history. This removes the old
+    //    separate blend pass + its bgra8 intermediate (the only
+    //    numeric change: vt is no longer requantized to 8-bit
+    //    before the pull, <=0.5 code, strictly less rounding).
+    //  - vtGenStabilize (fallback): stabilise an already-blended
+    //    gen texture, exactly as before.
+    // No threadgroup reduction / partials diagnostic any more
+    // (removed 2026-12-28): the avg-mix number cost a barrier
+    // tree + shared buffer per slot and decided nothing; Stats
+    // reports applied/EMA/reset/fallback + fused/fallback counts
+    // instead of a mix estimate.
+    func makeVTStabPipeline() {
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VTStabUniforms { float alpha; float strength;
+                                float emaKeep; int useHistory;
+                                float blendW; int width; int height;
+                                int pad; };
+        // Shared stabilise math: diff-gated Blend-base pull + EMA.
+        static half3 vtStabilisePixel(half3 vt, half3 blendBase,
+                                      half3 hist,
+                                      constant VTStabUniforms &u) {
+            half3 dB = vt - blendBase;
+            // Luma-dominant diff, widened thresholds (audit
+            // 2026-12-28): max-channel diff switched the gate
+            // off on saturated high-diff edges -- exactly where
+            // NE shimmer is worst. Luma carries the flicker;
+            // the 0.35 chroma term still protects isoluminant
+            // motion from a full Blend pull.
+            float diffBlend = max(
+                abs(dot(float3(dB),
+                        float3(0.2126, 0.7152, 0.0722))),
+                0.35 * float(max(max(abs(dB.r), abs(dB.g)),
+                                 abs(dB.b))));
+            // Small diff = NE shimmer on a picture Blend
+            // already gets right: pull hard. Large diff =
+            // motion/occlusion Blend would ghost: trust VT.
+            float trust = smoothstep(0.10, 0.35, diffBlend);
+            float wBlend = u.strength * (1.0 - trust);
+            half3 m1 = mix(vt, blendBase, half(wBlend));
+            if (u.useHistory == 0) return m1;
+            half3 dH = m1 - hist;
+            float diffHist = max(
+                abs(dot(float3(dH),
+                        float3(0.2126, 0.7152, 0.0722))),
+                0.35 * float(max(max(abs(dH.r), abs(dH.g)),
+                                 abs(dH.b))));
+            // EMA across slots/pairs, faded out wherever
+            // the picture actually moved: no ghosting.
+            // Widened luma gate, same reason as trust.
+            float keep = u.emaKeep
+                * (1.0 - smoothstep(0.07, 0.28, diffHist));
+            return mix(m1, hist, half(keep));
+        }
+        kernel void vtGenStabilize(
+                texture2d<float, access::read> vtTex [[texture(0)]],
+                texture2d<float, access::read> curTex [[texture(1)]],
+                texture2d<float, access::read> nextTex [[texture(2)]],
+                texture2d<float, access::read> histTex [[texture(3)]],
+                texture2d<float, access::write> outTex [[texture(4)]],
+                constant VTStabUniforms &u [[buffer(0)]],
+                uint2 gid [[thread_position_in_grid]]) {
+            if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
+            half3 vt = half3(vtTex.read(gid).rgb);
+            half3 blendBase = mix(half3(curTex.read(gid).rgb),
+                                  half3(nextTex.read(gid).rgb),
+                                  half(u.alpha));
+            half3 hist = half3(histTex.read(gid).rgb);
+            outTex.write(float4(float3(vtStabilisePixel(
+                vt, blendBase, hist, u)), 1.0), gid);
+        }
+        // Fused exact-alpha phase blend + stabilise: vt is the
+        // same half mix the interp blend kernel computed, then
+        // the identical stabilise math, one native pass total.
+        kernel void vtBlendStabilize(
+                texture2d<float, access::read> phaseA [[texture(0)]],
+                texture2d<float, access::read> phaseB [[texture(1)]],
+                texture2d<float, access::read> curTex [[texture(2)]],
+                texture2d<float, access::read> nextTex [[texture(3)]],
+                texture2d<float, access::read> histTex [[texture(4)]],
+                texture2d<float, access::write> outTex [[texture(5)]],
+                constant VTStabUniforms &u [[buffer(0)]],
+                uint2 gid [[thread_position_in_grid]]) {
+            if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
+            half3 vt = mix(half3(phaseA.read(gid).rgb),
+                           half3(phaseB.read(gid).rgb),
+                           half(u.blendW));
+            half3 blendBase = mix(half3(curTex.read(gid).rgb),
+                                  half3(nextTex.read(gid).rgb),
+                                  half(u.alpha));
+            half3 hist = half3(histTex.read(gid).rgb);
+            outTex.write(float4(float3(vtStabilisePixel(
+                vt, blendBase, hist, u)), 1.0), gid);
+        }
+        """
+        if let lib = try? device.makeLibrary(source: src, options: nil) {
+            if let fn = lib.makeFunction(name: "vtGenStabilize") {
+                vtStabPipeline = try? device.makeComputePipelineState(
+                    function: fn)
+            }
+            if let fn = lib.makeFunction(name: "vtBlendStabilize") {
+                vtBlendStabPipeline = try? device
+                    .makeComputePipelineState(function: fn)
+            }
+        }
+        if vtStabPipeline == nil || vtBlendStabPipeline == nil {
+            print("RyuMetal VT gen stabilise: pipeline unavailable (stab \(vtStabPipeline != nil), fused \(vtBlendStabPipeline != nil)), plain VT gen fallback")
+            fflush(stdout)
+        }
+    }
+    // One stabilise slot plan: ping-pong output + history state,
+    // shared by the fused and fallback encoders so history
+    // semantics cannot drift between them.
+    struct VTStabPlan {
+        var out: MTLTexture
+        var outIndex: Int
+        var history: MTLTexture? // nil = no EMA this slot
+        var emaKeep: Float
+    }
+    // Eligibility + history continuity for one slot. Returns nil
+    // = plain VT gen (Stab0 baseline, or counted fallback).
+    // History continuity is PTS-exact: same pair with advancing
+    // alpha, or the immediately following pair; any cut/seek/
+    // gap/mode/size change resets (counted).
+    func prepareVTStab(w: Int, h: Int, c: VideoFrame,
+                       n: VideoFrame, alpha: Float,
+                       chromaAmt: Float, seekGeneration: Int)
+        -> VTStabPlan? {
+        guard vtStabStrength > 0 else {
+            resetVTStabHistory() // Stab0: pure VT, no history kept
+            return nil
+        }
+        let key = "\(seekGeneration)|\(w)x\(h)"
+            + "|\(effectiveScalerMode)|\(chromaAmt)|\(vtStabLabel)"
+        if key != vtStabKey {
+            vtStabKey = key
+            resetVTStabHistory() // size/mode/seek change
+        }
+        if pairCut || isCutBefore(n) { resetVTStabHistory() }
+        let samePair = vtStabHistoryValid
+            && c.pts == vtStabLastCurPTS
+            && alpha > vtStabLastAlpha + 0.001
+        let nextPair = vtStabHistoryValid
+            && abs(c.pts - vtStabLastNextPTS) < 0.001
+            && alpha < 0.5
+        let useHistory = samePair || nextPair
+        if vtStabHistoryValid, !useHistory {
+            resetVTStabHistory() // cut/gap/backwards: no ghost
+        }
+        let outIndex = useHistory ? 1 - vtStabHistoryIndex : 0
+        ensureBGRAtexture(&vtStabTextures[outIndex], width: w, height: h)
+        var history: MTLTexture? = nil
+        if useHistory, vtStabHistoryValid,
+           let hist = vtStabTextures[vtStabHistoryIndex],
+           hist.width == w, hist.height == h {
+            history = hist
+        } else if useHistory {
+            resetVTStabHistory()
+        }
+        guard let out = vtStabTextures[outIndex] else {
+            vtStabFallbackCount += 1
+            resetVTStabHistory()
+            return nil
+        }
+        // Cross-pair EMA spans the real frame too (2 slot steps):
+        // keep a little less than within-pair.
+        return VTStabPlan(
+            out: out, outIndex: outIndex, history: history,
+            emaKeep: vtStabStrength * 0.7 * (nextPair ? 0.7 : 1.0))
+    }
+    func commitVTStab(plan: VTStabPlan, c: VideoFrame,
+                      n: VideoFrame, alpha: Float) {
+        vtStabHistoryIndex = plan.outIndex
+        vtStabHistoryValid = true
+        vtStabLastCurPTS = c.pts; vtStabLastNextPTS = n.pts
+        vtStabLastAlpha = alpha
+        vtStabAppliedCount += 1
+        if plan.history != nil { vtStabEMACount += 1 }
+    }
+    struct VTStabUniforms { var alpha: Float; var strength: Float
+                            var emaKeep: Float; var useHistory: Int32
+                            var blendW: Float; var width: Int32
+                            var height: Int32; var pad: Int32 }
+    // Stabilise one native-res VT gen slot (fallback two-pass
+    // path). Returns the ping-pong output texture (also the EMA
+    // history for the next slot), or nil = plain VT gen.
+    // Endpoints must be the same domain as vtGen: chroma'd when
+    // gen was chroma pre-blended, raw bases otherwise (caller
+    // picks).
+    func encodeVTGenStabilize(cmd: MTLCommandBuffer, vtGen: MTLTexture,
+                              curBase: MTLTexture?, nextBase: MTLTexture?,
+                              c: VideoFrame, n: VideoFrame, alpha: Float,
+                              chromaAmt: Float, seekGeneration: Int)
+        -> MTLTexture? {
+        guard vtStabStrength > 0 else {
+            resetVTStabHistory() // Stab0: pure VT, no history kept
+            return nil
+        }
+        let w = vtGen.width, h = vtGen.height
+        guard let vtStabPipeline, let curBase, let nextBase,
+              vtGen.pixelFormat == .bgra8Unorm,
+              curBase.width == w, curBase.height == h,
+              nextBase.width == w, nextBase.height == h,
+              curBase.pixelFormat == .bgra8Unorm,
+              nextBase.pixelFormat == .bgra8Unorm else {
+            vtStabFallbackCount += 1
+            resetVTStabHistory()
+            return nil
+        }
+        guard let plan = prepareVTStab(
+            w: w, h: h, c: c, n: n, alpha: alpha,
+            chromaAmt: chromaAmt, seekGeneration: seekGeneration),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            if vtStabStrength > 0 { vtStabFallbackCount += 1 }
+            resetVTStabHistory()
+            return nil
+        }
+        var u = VTStabUniforms(
+            alpha: alpha, strength: vtStabStrength,
+            emaKeep: plan.emaKeep,
+            useHistory: plan.history != nil ? 1 : 0,
+            blendW: 0, width: Int32(w), height: Int32(h), pad: 0)
+        enc.setComputePipelineState(vtStabPipeline)
+        enc.setTexture(vtGen, index: 0)
+        enc.setTexture(curBase, index: 1)
+        enc.setTexture(nextBase, index: 2)
+        enc.setTexture(plan.history ?? vtGen, index: 3)
+        enc.setTexture(plan.out, index: 4)
+        enc.setBytes(&u, length: MemoryLayout<VTStabUniforms>.size,
+                     index: 0)
+        enc.dispatchThreads(
+            MTLSize(width: w, height: h, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        commitVTStab(plan: plan, c: c, n: n, alpha: alpha)
+        return plan.out
+    }
+    // Fused exact-alpha phase blend + stabilise in ONE native
+    // pass (root SDR slot build). Returns the ping-pong output,
+    // or nil = ineligible: caller falls back to the existing
+    // blend pass + encodeVTGenStabilize, counted here. Pure
+    // eligibility is checked before any history mutation, so a
+    // fallback leaves history exactly as the two-pass path
+    // would have found it. Stab0 is not a fallback (plain blend
+    // is the requested picture).
+    func encodeVTBlendStabilize(cmd: MTLCommandBuffer,
+                                phaseA: MTLTexture, phaseB: MTLTexture,
+                                blendW: Float,
+                                curBase: MTLTexture?,
+                                nextBase: MTLTexture?,
+                                c: VideoFrame, n: VideoFrame,
+                                alpha: Float, chromaAmt: Float,
+                                seekGeneration: Int) -> MTLTexture? {
+        guard vtStabStrength > 0 else { return nil }
+        let w = phaseA.width, h = phaseA.height
+        guard let vtBlendStabPipeline, let curBase, let nextBase,
+              phaseA.pixelFormat == .bgra8Unorm,
+              phaseB.width == w, phaseB.height == h,
+              phaseB.pixelFormat == .bgra8Unorm,
+              curBase.width == w, curBase.height == h,
+              nextBase.width == w, nextBase.height == h,
+              curBase.pixelFormat == .bgra8Unorm,
+              nextBase.pixelFormat == .bgra8Unorm else {
+            vtBlendStabFallbackCount += 1
+            return nil
+        }
+        guard let plan = prepareVTStab(
+            w: w, h: h, c: c, n: n, alpha: alpha,
+            chromaAmt: chromaAmt, seekGeneration: seekGeneration),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            vtBlendStabFallbackCount += 1
+            vtStabFallbackCount += 1
+            resetVTStabHistory()
+            return nil
+        }
+        var u = VTStabUniforms(
+            alpha: alpha, strength: vtStabStrength,
+            emaKeep: plan.emaKeep,
+            useHistory: plan.history != nil ? 1 : 0,
+            blendW: blendW, width: Int32(w), height: Int32(h),
+            pad: 0)
+        enc.setComputePipelineState(vtBlendStabPipeline)
+        enc.setTexture(phaseA, index: 0)
+        enc.setTexture(phaseB, index: 1)
+        enc.setTexture(curBase, index: 2)
+        enc.setTexture(nextBase, index: 3)
+        enc.setTexture(plan.history ?? phaseA, index: 4)
+        enc.setTexture(plan.out, index: 5)
+        enc.setBytes(&u, length: MemoryLayout<VTStabUniforms>.size,
+                     index: 0)
+        enc.dispatchThreads(
+            MTLSize(width: w, height: h, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        commitVTStab(plan: plan, c: c, n: n, alpha: alpha)
+        vtBlendStabFusedCount += 1 // one blend pass removed
+        return plan.out
+    }
 
     // MARK: Motion blur (fused into post / fused tone-map)
     // The mix with the half-res previous blurred frame happens
@@ -7759,6 +12857,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         struct Uniforms { int2 offset; int2 outSize; float sharpenAmt; float debandAmt;
                           float sigmoidAmt; float grainAmt; float ditherAmt; float seed;
                           float edrMode; float expandPeak; float blurAlpha; float pad; };
+        // writeAccum variant: also write half-res motion-blur
+        // accumulation (2x2 average of final colour via tile),
+        // eliminating the separate blurAccum pass that read the
+        // whole 4K rgba16 drawable back every vsync (2.61ms of
+        // 11.91ms heavy anime, 2026-12-28). Same math as accumUpdate.
+        constant bool writeAccum [[function_constant(0)]];
+        constexpr sampler blurSampler(coord::normalized,
+                                      filter::linear,
+                                      address::clamp_to_edge);
         static float4 sampleBilinear(texture2d<float, access::read> tex, float2 pos) {
             float2 maxPos = float2(tex.get_width() - 1, tex.get_height() - 1);
             pos = clamp(pos, float2(0.0), maxPos);
@@ -7770,75 +12877,90 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         kernel void post(texture2d<float, access::read> inTex [[texture(0)]],
                          texture2d<float, access::write> outTex [[texture(1)]],
-                         texture2d<float, access::read> prevTex [[texture(2)]],
+                         texture2d<float, access::sample> prevTex [[texture(2)]],
+                         texture2d<float, access::write> accumTex [[texture(3)]],
                          constant Uniforms &u [[buffer(0)]],
-                         uint2 gid [[thread_position_in_grid]]) {
-            if (int(gid.x) >= u.outSize.x || int(gid.y) >= u.outSize.y) return;
+                         uint2 groupPos [[threadgroup_position_in_grid]],
+                         uint2 localPos [[thread_position_in_threadgroup]]) {
+            threadgroup half3 accumTile[16 * 16]; // dead when !writeAccum
+            threadgroup half3 tile[18 * 18]; // centre+halo, deband/sharpen only
+            uint2 gid = groupPos * 16 + localPos;
+            bool inBounds = int(gid.x) < u.outSize.x && int(gid.y) < u.outSize.y;
             // Input may be native 4K with scaler bypassed: sample scaled.
             // scale == 1 in the normal upscale path (mid == outSize).
             float2 scale = float2(inTex.get_width(), inTex.get_height())
                          / float2(max(u.outSize, int2(1)));
-            float2 pos = (float2(gid) + 0.5) * scale - 0.5;
+            // Clamp compute coords so out-of-bounds tile threads (odd
+            // sizes) still reach the accum barriers with valid reads.
+            uint2 cgid = min(gid, uint2(max(u.outSize - 1, int2(0))));
+            float2 pos = (float2(cgid) + 0.5) * scale - 0.5;
             bool unitScale = abs(scale.x - 1.0) < 0.001 && abs(scale.y - 1.0) < 0.001;
-            // Fast path: at unit scale bilinear degenerates to one texel, so
-            // read directly (5 reads/pixel instead of 20). This pass runs at
-            // output res (4K) every vsync; it was a major slice of GPU time.
-            float4 c = unitScale ? inTex.read(gid) : sampleBilinear(inTex, pos);
             bool edrLinear = u.edrMode > 1.5;
-            // Neighbour average only feeds deband/sharpen; skip its 4 taps
-            // entirely when both are off (Off profile / identity).
-            float3 rgb = c.rgb;
+            // Post chain in half (bgra8/rgba16 in, rgba16 out): same
+            // thresholds/formulas, half ALU rate on Apple GPUs.
+            // Centre + neighbours from an 18x18 threadgroup tile
+            // (was 5 direct 4K reads per texel; post 2.86-2.90ms in
+            // the Temporal log 2026-12-28). Tile load is ~1.27
+            // reads/texel, neighbours are threadgroup reads. Same
+            // math/edge clamping as the direct-read version.
+            half3 rgb;
             if (u.debandAmt > 0.001 || u.sharpenAmt > 0.001) {
-                float4 avg;
-                if (unitScale) {
-                    uint2 maxGid = uint2(inTex.get_width() - 1, inTex.get_height() - 1);
-                    avg = (inTex.read(uint2(min(gid.x + 1, maxGid.x), gid.y)) +
-                           inTex.read(uint2(gid.x > 0 ? gid.x - 1 : 0, gid.y)) +
-                           inTex.read(uint2(gid.x, min(gid.y + 1, maxGid.y))) +
-                           inTex.read(uint2(gid.x, gid.y > 0 ? gid.y - 1 : 0))) * 0.25;
-                } else {
-                    avg = (sampleBilinear(inTex, pos + float2(scale.x, 0.0)) +
-                           sampleBilinear(inTex, pos - float2(scale.x, 0.0)) +
-                           sampleBilinear(inTex, pos + float2(0.0, scale.y)) +
-                           sampleBilinear(inTex, pos - float2(0.0, scale.y))) * 0.25;
+                uint tid = localPos.y * 16 + localPos.x;
+                int2 tileOrigin = int2(groupPos) * 16 - 1;
+                int2 maxCoord = max(u.outSize - 1, int2(0));
+                for (uint i = tid; i < 18 * 18; i += 256) {
+                    int2 coord = tileOrigin + int2(int(i % 18), int(i / 18));
+                    uint2 g = uint2(clamp(coord, int2(0), maxCoord));
+                    float2 tp = (float2(g) + 0.5) * scale - 0.5;
+                    tile[i] = half3(unitScale ? inTex.read(g).rgb
+                                              : sampleBilinear(inTex, tp).rgb);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint cx = localPos.x + 1, cy = localPos.y + 1;
+                rgb = tile[cy * 18 + cx];
+                half3 avg = (tile[cy * 18 + cx + 1] + tile[cy * 18 + cx - 1]
+                           + tile[(cy + 1) * 18 + cx]
+                           + tile[(cy - 1) * 18 + cx]) * 0.25h;
                 // Gamma-tuned thresholds; sqrt approx in EDR linear.
-                float edge = edrLinear
-                    ? length(sqrt(max(c.rgb, 0.0)) - sqrt(max(avg.rgb, 0.0)))
-                    : length(c.rgb - avg.rgb);
-                float3 debanded = u.debandAmt > 0.001
-                    ? mix(c.rgb, mix(avg.rgb, c.rgb, smoothstep(0.0, 0.03, edge)), u.debandAmt)
-                    : c.rgb;
-                float sharpAmt = u.sharpenAmt * (1.0 - smoothstep(0.05, 0.25, edge));
-                rgb = debanded + (debanded - avg.rgb) * sharpAmt;
+                half edge = edrLinear
+                    ? length(sqrt(max(rgb, half3(0.0h))) - sqrt(max(avg, half3(0.0h))))
+                    : length(rgb - avg);
+                half3 debanded = u.debandAmt > 0.001
+                    ? mix(rgb, mix(avg, rgb, smoothstep(0.0h, 0.03h, edge)), half(u.debandAmt))
+                    : rgb;
+                half sharpAmt = half(u.sharpenAmt) * (1.0h - smoothstep(0.05h, 0.25h, edge));
+                rgb = debanded + (debanded - avg) * sharpAmt;
+            } else {
+                rgb = half3(unitScale ? inTex.read(cgid).rgb
+                                      : sampleBilinear(inTex, pos).rgb);
             }
             if (u.sigmoidAmt > 0.001) {
-                float3 cl = clamp(rgb, 0.0, 1.0);
-                float3 sig = cl * cl * (3.0 - 2.0 * cl);
-                float3 amt = u.sigmoidAmt * (1.0 - smoothstep(0.9, 1.1, rgb));
+                half3 cl = clamp(rgb, half3(0.0h), half3(1.0h));
+                half3 sig = cl * cl * (3.0h - 2.0h * cl);
+                half3 amt = half(u.sigmoidAmt) * (1.0h - smoothstep(half3(0.9h), half3(1.1h), rgb));
                 rgb = mix(rgb, sig, amt);
             }
-            float3 out = rgb;
+            half3 out = rgb;
             // Cheap integer hash (was sin-based, per 4K pixel) and only
             // when dither/grain are actually on.
             if (!edrLinear && u.ditherAmt > 0.001) { // static hash; EDR float needs no dither
                 uint h = gid.x * 374761393u + gid.y * 668265263u;
                 h = (h ^ (h >> 13)) * 1274126177u;
-                out += (float(h >> 8) * (1.0 / 16777216.0) - 0.5) / 255.0 * u.ditherAmt;
+                out += half((float(h >> 8) * (1.0 / 16777216.0) - 0.5) / 255.0 * u.ditherAmt);
             }
             if (u.grainAmt > 0.0001) { // seeded hash: grain animates
                 uint h = gid.x * 374761393u + gid.y * 668265263u
                        + uint(u.seed) * 2246822519u;
                 h = (h ^ (h >> 13)) * 1274126177u;
                 float gScale = edrLinear
-                    ? clamp(2.0 * sqrt(max(dot(out, float3(0.2126, 0.7152, 0.0722)), 0.0)), 0.15, 2.0)
+                    ? clamp(2.0 * sqrt(max(dot(float3(out), float3(0.2126, 0.7152, 0.0722)), 0.0)), 0.15, 2.0)
                     : 1.0;
-                out += (float(h >> 8) * (1.0 / 16777216.0) - 0.5) * 2.0 * u.grainAmt * gScale;
+                out += half((float(h >> 8) * (1.0 / 16777216.0) - 0.5) * 2.0 * u.grainAmt * gScale);
             }
             if (u.edrMode > 0.5 && !edrLinear) {
                 // SDR gamma -> EDR linear (extendedLinearSRGB):
                 // SDR white stays 1.0, picture unchanged on HDR surface.
-                out = pow(max(out, 0.0), float3(2.2));
+                out = exp2(log2(max(out, half3(0.0001h))) * 2.2h); // gamma->linear, SFU exp2/log2 (was pow)
                 if (u.expandPeak > 1.01) {
                     // SDR->HDR inverse tone map: scalar (hue-preserving)
                     // gain only above a knee at linear ~0.45 (gamma
@@ -7847,41 +12969,82 @@ final class Renderer: NSObject, MTKViewDelegate {
                     // colours expand less (no neon), and a uniform
                     // soft cap keeps channels in headroom without
                     // hue shift from per-channel clipping.
-                    float y = dot(out, float3(0.2126, 0.7152, 0.0722));
-                    float t = smoothstep(0.45, 1.0, y);
-                    float mx = max(out.r, max(out.g, out.b));
-                    float mn = min(out.r, min(out.g, out.b));
-                    float sat = mx > 0.001 ? (mx - mn) / mx : 0.0;
-                    float satGuard = 1.0 - 0.5 * smoothstep(0.5, 0.9, sat);
-                    float gain = 1.0 + (u.expandPeak - 1.0) * t * t * satGuard;
+                    half y = dot(out, half3(0.2126h, 0.7152h, 0.0722h));
+                    half t = smoothstep(0.45h, 1.0h, y);
+                    half mx = max(out.r, max(out.g, out.b));
+                    half mn = min(out.r, min(out.g, out.b));
+                    half sat = mx > 0.001h ? (mx - mn) / mx : half(0.0h);
+                    half satGuard = 1.0h - 0.5h * smoothstep(0.5h, 0.9h, sat);
+                    half gain = 1.0h + (half(u.expandPeak) - 1.0h) * t * t * satGuard;
                     out *= gain;
-                    float cap = u.expandPeak;
-                    float omx = max(out.r, max(out.g, out.b));
+                    half cap = half(u.expandPeak);
+                    half omx = max(out.r, max(out.g, out.b));
                     if (omx > cap) {
-                        float over = omx / cap;
-                        out *= (1.0 + (over - 1.0) * 0.25) / over; // soft rolloff
+                        half over = omx / cap;
+                        out *= (1.0h + (over - 1.0h) * 0.25h) / over; // soft rolloff
                     }
                 }
             }
             // Motion blur fused into post: mix with half-res prev
             // blurred frame here instead of a separate full-res
-            // drawable read+write pass (accum update stays separate,
-            // 1/16 threads). Drawable domain, after EDR expansion,
-            // exactly where the old final pass mixed.
+            // drawable read+write pass. Hardware bilinear sample
+            // (was manual 4-read per 4K texel). Drawable domain,
+            // after EDR expansion, exactly where the old final
+            // pass mixed.
             if (u.blurAlpha > 0.001) {
-                float2 hp = (float2(gid) + 0.5)
+                float2 hp = (float2(cgid) + 0.5)
                     * float2(prevTex.get_width(), prevTex.get_height())
                     / float2(max(u.outSize, int2(1))) - 0.5;
-                out = mix(out, sampleBilinear(prevTex, hp).rgb, u.blurAlpha);
+                float3 prev = prevTex.sample(blurSampler,
+                    (hp + 0.5) / float2(prevTex.get_width(),
+                                        prevTex.get_height())).rgb;
+                out = mix(out, half3(prev), half(u.blurAlpha));
             }
             uint2 dst = uint2(int2(gid) + u.offset);
-            if (dst.x < outTex.get_width() && dst.y < outTex.get_height())
-                outTex.write(float4(out, 1.0), dst);
+            if (inBounds && dst.x < outTex.get_width() && dst.y < outTex.get_height())
+                outTex.write(float4(float3(out), 1.0), dst);
+            if (writeAccum) {
+                accumTile[localPos.y * 16 + localPos.x] = out;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                // 2x2 blocks never cross a 16-wide tile (even origin);
+                // edge blocks average only in-bounds texels, exactly
+                // like accumUpdate's rect count.
+                if ((localPos.x & 1u) == 0u && (localPos.y & 1u) == 0u && inBounds) {
+                    uint tx = localPos.x, ty = localPos.y;
+                    half3 sum = accumTile[ty * 16 + tx];
+                    half count = 1.0h;
+                    if (int(gid.x) + 1 < u.outSize.x) {
+                        sum += accumTile[ty * 16 + tx + 1]; count += 1.0h;
+                    }
+                    if (int(gid.y) + 1 < u.outSize.y) {
+                        sum += accumTile[(ty + 1) * 16 + tx]; count += 1.0h;
+                        if (int(gid.x) + 1 < u.outSize.x) {
+                            sum += accumTile[(ty + 1) * 16 + tx + 1]; count += 1.0h;
+                        }
+                    }
+                    uint2 ag = gid / 2;
+                    if (ag.x < accumTex.get_width() && ag.y < accumTex.get_height())
+                        accumTex.write(float4(float3(sum / count), 1.0), ag);
+                }
+            }
         }
         """
-        if let lib = try? device.makeLibrary(source: src, options: nil),
-           let fn = lib.makeFunction(name: "post") {
-            postPipeline = try? device.makeComputePipelineState(function: fn)
+        if let lib = try? device.makeLibrary(source: src, options: nil) {
+            for accum in [false, true] {
+                let fc = MTLFunctionConstantValues()
+                var flag = accum
+                fc.setConstantValue(&flag, type: .bool, index: 0)
+                if let fn = try? lib.makeFunction(name: "post",
+                                                  constantValues: fc),
+                   let pipe = try? device.makeComputePipelineState(function: fn) {
+                    if accum { postAccumPipeline = pipe }
+                    else { postPipeline = pipe }
+                }
+            }
+        }
+        if postAccumPipeline == nil {
+            print("RyuMetal post+accum pipeline unavailable; blurAccum stays separate")
+            fflush(stdout)
         }
     }
 
@@ -7897,29 +13060,54 @@ final class Renderer: NSObject, MTKViewDelegate {
             half y = dot(rgb, half3(0.2126h, 0.7152h, 0.0722h));
             return half3(y, (rgb.b - y) * 0.5389h, (rgb.r - y) * 0.6350h);
         }
+        // Tile kernel: 18x18 YCbCr tile (centre+halo) loaded once,
+        // guided chroma from threadgroup memory. Was 9 BGRA reads +
+        // 9 toYCbCr per texel; now ~1.27 reads + 1 convert per
+        // texel, identical math/weights (centre weight is exactly
+        // exp2(0)=1). Temporal/Spatial Anime pre-pass + gen phase
+        // endpoints + old path; VT-SR amt 0 never runs it. All
+        // dispatch sites use dispatchThreadgroups 16x16 (partial
+        // groups would break the barrier).
         kernel void chroma(texture2d<float, access::read> inTex [[texture(0)]],
                            texture2d<float, access::write> outTex [[texture(1)]],
                            constant float &chromaAmt [[buffer(0)]],
-                           uint2 gid [[thread_position_in_grid]]) {
-            if (gid.x >= inTex.get_width() || gid.y >= inTex.get_height()) return;
-            half4 c = half4(inTex.read(gid));
-            half3 center = toYCbCr(c.rgb);
+                           uint2 groupPos [[threadgroup_position_in_grid]],
+                           uint2 localPos [[thread_position_in_threadgroup]]) {
+            threadgroup half4 tile[18 * 18]; // YCbCr in xyz
+            int2 tileOrigin = int2(groupPos) * 16 - 1;
+            uint tid = localPos.y * 16 + localPos.x;
+            int2 maxCoord = int2(inTex.get_width() - 1,
+                                 inTex.get_height() - 1);
+            for (uint i = tid; i < 18 * 18; i += 256) {
+                int2 coord = tileOrigin
+                    + int2(int(i % 18), int(i / 18));
+                uint2 g = uint2(clamp(coord, int2(0), maxCoord));
+                tile[i] = half4(toYCbCr(half3(inTex.read(g).rgb)),
+                                1.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint2 gid = groupPos * 16 + localPos;
+            if (gid.x >= outTex.get_width()
+                || gid.y >= outTex.get_height()) return;
+            uint cx = localPos.x + 1, cy = localPos.y + 1;
+            half3 center = tile[cy * 18 + cx].xyz;
             half2 chromaSum = half2(0.0h);
             half weightSum = 0.0h;
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
-                    uint2 g = uint2(clamp(int2(gid) + int2(dx, dy),
-                                          int2(0), int2(inTex.get_width() - 1, inTex.get_height() - 1)));
-                    half3 n = toYCbCr(half3(inTex.read(g).rgb));
+                    half3 n = tile[(int(cy) + dy) * 18
+                                   + (int(cx) + dx)].xyz;
                     half lumaDiff = n.x - center.x;
-                    half w = exp(-lumaDiff * lumaDiff * 400.0h) // range weight (luma guidance)
-                           * (dx == 0 && dy == 0 ? 1.0h : (dx == 0 || dy == 0 ? 0.7h : 0.5h));
+                    half w = (dx == 0 && dy == 0) ? 1.0h
+                        : exp2(-lumaDiff * lumaDiff * 577.078h)
+                          * (dx == 0 || dy == 0 ? 0.7h : 0.5h);
                     chromaSum += n.yz * w;
                     weightSum += w;
                 }
             }
             half2 guided = chromaSum / max(weightSum, 0.00001h);
-            half2 sharpChroma = center.yz + (center.yz - guided) * 1.6h * half(chromaAmt);
+            half2 sharpChroma = center.yz
+                + (center.yz - guided) * 1.6h * half(chromaAmt);
             half y = center.x;
             // BT.709 inverse: R=Y+1.5748Cr, G=Y-0.1873Cb-0.4681Cr, B=Y+1.8556Cb
             half3 rgb = half3(y + 1.5748h * sharpChroma.y,
@@ -8014,7 +13202,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         scaler = nil; temporalScaler = nil
         prevClock = -1; staticFrame = nil
         droppedFrames = 0; lateFrames = 0; flowCapNoted = false; scalerBypass = false
-        forceScalerBypass = false; templatePending = false; appliedTemplateName = ""
+        forceScalerBypass = false; templatePending = false; appliedTemplateName = ""; perFileSettingsOverride = false
         vtFallbackReason = ""; vtInputLabel = ""
         vtSRFallbackReason = ""; vtSRLabel = ""
         clearVTSRCache(resetCounters: true)
@@ -8024,9 +13212,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         genLock.lock(); vtHardFailKeys.removeAll(); vtAttemptCache.removeAll()
         genFailedModes = genFailedModes.filter { !$0.hasPrefix("vt-") }; genLock.unlock()
         flowLock.lock(); flowSlowWarned = false; flowLock.unlock()
-        adaptiveSpatialActive = false; adaptiveHighSince = nil; adaptiveLowSince = nil
-        resetGovernor() // new file re-earns degrade from full quality
-        gpuStatsLock.lock(); gpuMsAvg = 0; gpuStatsLock.unlock() // stale EMA must not downgrade the new file
+        smoothedPeak = 1000 // DV smoothing must not carry across files
+        smoothedTrim = (slope: Float(1), offset: Float(0), power: Float(1))
+        lastDOVIPTS = -1
+        gpuStatsLock.lock(); gpuMsAvg = 0; gpuMsPeak = 0
+        gpuPresentMsPeak = 0; gpuStatsLock.unlock() // stale EMA/peak must not downgrade the new file
         lastSeenSeekGeneration = -1; hasPresentedGoodFrame = false
         invalidateFrameStateForSeek() // also nils plane/next/cache textures
         accumValid = false; accumLastPTS = -1
@@ -8043,7 +13233,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 edrEnabled = st.edrEnabled
                 sdrExpansion = SDRExpansion(rawValue: st.sdrExpansion) ?? .off
                 motionBlur = MotionBlurMode(rawValue: st.motionBlur) ?? .off
-                appliedTemplateName = "Per-file"
+                appliedTemplateName = "Per-file"; perFileSettingsOverride = true
             } else {
                 if let st { statsEnabled = st.statsEnabled }
                 if let globalEDRDefault { edrEnabled = globalEDRDefault }
@@ -8065,8 +13255,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         p.zeroCopyEnabled = textureCache != nil
         p.preferredOutputDeviceUID = audioOutputDeviceUID
         player = p
-        // No per-file state: last explicit global choice, else Blend
-        // (Flow warp flickers on live action; Blend is the safe default).
+        // No per-file state: last explicit global choice, else VT.
         smoothMode = globalSmoothDefault ?? .vt
         if let globalEDRDefault { edrEnabled = globalEDRDefault }
         if let globalSDRExpansionDefault {
@@ -8084,14 +13273,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             p.preferredSubtitleTrack = st.subtitleTrack
             p.setSubtitleDelay(st.subtitleDelay)
             statsEnabled = st.statsEnabled
-            if st.settingsSaved || st.duration > 0 {
+            if st.settingsSaved {
                 smoothMode = Self.smoothMode(from: st.smooth) ?? .off
                 restoreScaler(from: st.scaler)
                 postProfile = PostProfile(rawValue: st.postProfile) ?? .anime
                 edrEnabled = st.edrEnabled
                 sdrExpansion = SDRExpansion(rawValue: st.sdrExpansion) ?? .off
                 motionBlur = MotionBlurMode(rawValue: st.motionBlur) ?? .off
-                appliedTemplateName = "Per-file"
+                appliedTemplateName = "Per-file"; perFileSettingsOverride = true
             } else {
                 templatePending = true
             }
@@ -8126,18 +13315,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         let graphOn = graphEnabled
         let graphWasDirty = graphDirty
         graphDirty = false
-        let govOn = governorEnabled
+        let bicubicOn = bicubicSmoothingEnabled
+        let bicubicWasDirty = bicubicSmoothingDirty
+        bicubicSmoothingDirty = false
         let outputUID = audioOutputDeviceUID
-        let govWasDirty = governorDirty
-        governorDirty = false
-        let tplPending = templatePending
+        let perFileOverride = perFileSettingsOverride
         templateDirty = false
         // Snapshot everything needed on the calling (main) thread; the
         // disk load/merge/write then runs off-main for periodic saves.
         // Was: JSON load + encode + atomic write on main every 5s.
         var entry: FileState?
         var staticPatch: (post: String, stats: Bool, scaler: String, edr: Bool, expansion: String, blur: String)?
-        if let player {
+        if let player, { player.lock.lock(); defer { player.lock.unlock() }; return !player.openFailed }() {
             let lists = player.trackLists()
             entry = FileState(
                 position: player.clock(), duration: player.duration,
@@ -8151,13 +13340,13 @@ final class Renderer: NSObject, MTKViewDelegate {
                 motionBlur: motionBlur.rawValue,
                 subtitleDelay: player.currentSubtitleDelay,
                 lastPlayed: currentLastPlayed,
-                settingsSaved: !tplPending, templateMode: tplMode)
+                settingsSaved: perFileOverride, templateMode: tplMode)
         } else if staticFrame != nil {
             staticPatch = (postProfile.rawValue, statsEnabled,
                            scalerPersistenceName,
                            edrEnabled, sdrExpansion.rawValue,
                            motionBlur.rawValue)
-        } else if globalSmooth == nil && globalEDR == nil && globalExpansion == nil && globalBlur == nil && !tplDirty && !graphWasDirty && !govWasDirty { return }
+        } else if globalSmooth == nil && globalEDR == nil && globalExpansion == nil && globalBlur == nil && !tplDirty && !graphWasDirty && !bicubicWasDirty { return }
         // else: no file open, global-default-only save (Smooth toggled
         // before opening anything)
         lastStateSave = Date()
@@ -8174,7 +13363,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.hdrTemplate = tplHDR
             g.customTemplate = tplCustom
             g.graphEnabled = graphOn
-            g.governorEnabled = govOn
+            g.bicubicSmoothing = bicubicOn
             g.audioOutputDeviceUID = outputUID
             dict["__global__"] = g
             if path != self.historySuppressedPath {
@@ -8188,7 +13377,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     st.edrEnabled = staticPatch.edr
                     st.sdrExpansion = staticPatch.expansion
                     st.motionBlur = staticPatch.blur
-                    st.settingsSaved = !tplPending
+                    st.settingsSaved = perFileOverride
                     st.templateMode = tplMode
                     st.lastPlayed = self.currentLastPlayed
                     dict[path] = st
@@ -8279,7 +13468,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         fflush(stdout)
         displaySleepAssertionID = 0
     }
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { scaler = nil; temporalScaler = nil; midTexture = nil; needsTemporalReset = true }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { resetScalerHistoriesForTransition() }
 
     // Media time at the predicted presentation instant of the drawable
     // being built now: last presentedTime + one refresh interval,
@@ -8327,12 +13516,58 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Frame graph: executor owns per-node command buffers, so
         // rotateStage must not split them; prep+node GPU times feed
         // stageBox and finishDraw adds the tail, keeping gpuMsAvg
-        // (adaptive scaler) a whole-frame number in graph mode too.
+        // a whole-frame number in graph mode too.
         var graphActiveThisDraw = false
         var graphAccounting = false
+        // Peak pass work labels: counter snapshot at stage start,
+        // delta at commit = what this buffer actually encoded
+        // (Temporal encode vs cache hit, slot build vs hit,
+        // chroma/detail/quantize counts). Captured as a String
+        // before commit, so completion handlers never race the
+        // main thread's counters.
+        func workSnapshot() -> [Int] {
+            [temporalEncodeCount, spatialRealEncodeCount,
+             upscaledEncodeCount, upscaledCacheHitCount,
+             chromaTileEncodeCount, genSlotBuildCount,
+             genSlotCacheHitCount, genBaseSpatialCount,
+             realDetailExtractCount, vtMatchQuantizeCount,
+             vtBlendStabFusedCount, genDetailPostBlendCount,
+             planarChromaFusedCount, bicubicRealCount + bicubicGenCount]
+        }
+        func workLabel(since snap: [Int], stage: String) -> String {
+            let now = workSnapshot()
+            let names = ["TemporalEncode", "SpatialEncode",
+                         "upscaleEncode", "upscaleHit", "chromaTile",
+                         "slotBuild", "slotHit", "genBaseSpatial",
+                         "detailExtract", "vtMatchQuantize",
+                         "fusedBlendStab", "detailPostBlend",
+                         "planarChromaFused", "bicubicSmooth"]
+            var parts: [String] = []
+            for i in names.indices where now[i] > snap[i] {
+                parts.append("\(names[i])x\(now[i] - snap[i])")
+            }
+            if parts.isEmpty {
+                return stage == "post" || stage == "warp+post"
+                    ? "post only (no encode/build this draw)"
+                    : "cache-hit/no encode"
+            }
+            return parts.joined(separator: "+")
+        }
+        var stageWorkSnapshot = workSnapshot()
+        let drawWorkSnapshot = stageWorkSnapshot
+        var graphWorkLabels: [String: String] = [:]
         func commitStage(final: Bool) {
             let name = currentStage
             let buf = cmd
+            let work = workLabel(since: stageWorkSnapshot,
+                                 stage: name)
+            stageWorkSnapshot = workSnapshot()
+            let presentWork = final
+                ? workLabel(since: drawWorkSnapshot, stage: "present")
+                : "" 
+            if stageBox.firstCommit == 0 {
+                stageBox.firstCommit = CACurrentMediaTime()
+            }
             buf.addCompletedHandler { [weak self] b in
                 let ms = (b.gpuEndTime - b.gpuStartTime) * 1000
                 guard let self, ms >= 0, ms < 1000 else { return }
@@ -8340,10 +13575,37 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let prev = self.gpuStageMsAvg[name] ?? 0
                 self.gpuStageMsAvg[name] = prev == 0 ? ms
                     : prev + (ms - prev) * 0.05
+                self.gpuStageMsPeak[name] = max(ms,
+                    (self.gpuStageMsPeak[name] ?? 0) * 0.98)
+                self.notePeakPass("present-\(name)", ms,
+                                  "present \(name): \(work)")
+                stageBox.noteSpan(start: b.gpuStartTime,
+                                  end: b.gpuEndTime)
                 if final {
-                    let total = stageBox.totalMs + ms
+                    // Off-present spread work (gen slot prebuild /
+                    // upcoming upscale) is real GPU work: add it
+                    // back into this draw's busy total so Stats and
+                    // Stats never see it as free.
+                    let spreadOwed = self.pendingSpreadMs
+                    let total = stageBox.totalMs + ms + spreadOwed
+                    self.pendingSpreadMs = 0
+                    stageBox.totalMs = total
                     self.gpuMsAvg = self.gpuMsAvg == 0 ? total
                         : self.gpuMsAvg + (total - self.gpuMsAvg) * 0.05
+                    self.gpuMsPeak = max(total, self.gpuMsPeak * 0.98)
+                    self.gpuPresentMsPeak = max(total - spreadOwed,
+                        self.gpuPresentMsPeak * 0.98)
+                    self.notePeakPass("present-total",
+                                      total - spreadOwed,
+                                      "present total: \(presentWork)")
+                    if let (wait, idle) = stageBox.waitIdleMs() {
+                        self.gpuWaitMsAvg = self.gpuWaitMsAvg == 0 ? wait
+                            : self.gpuWaitMsAvg
+                                + (wait - self.gpuWaitMsAvg) * 0.05
+                        self.gpuIdleMsAvg = self.gpuIdleMsAvg == 0 ? idle
+                            : self.gpuIdleMsAvg
+                                + (idle - self.gpuIdleMsAvg) * 0.05
+                    }
                 } else {
                     stageBox.totalMs += ms
                 }
@@ -8367,18 +13629,43 @@ final class Renderer: NSObject, MTKViewDelegate {
                 commitStage(final: true)
                 return
             }
-            // Whole-frame GPU EMA for the adaptive scaler. Attached
+            // Whole-frame GPU EMA for Stats. Attached
             // here (not at draw start) so graph draws, which commit
             // prep/node buffers early, are not timed on prep alone.
             let buf = cmd
             let accounting = graphAccounting
+            let presentWork = workLabel(since: drawWorkSnapshot,
+                                        stage: "present")
+            if stageBox.firstCommit == 0 {
+                stageBox.firstCommit = CACurrentMediaTime()
+            }
             buf.addCompletedHandler { [weak self] b in
                 let ms = (b.gpuEndTime - b.gpuStartTime) * 1000
                 guard let self, ms > 0, ms < 1000 else { return }
                 self.gpuStatsLock.lock()
-                let total = accounting ? stageBox.totalMs + ms : ms
+                stageBox.noteSpan(start: b.gpuStartTime,
+                                  end: b.gpuEndTime)
+                let spreadOwed = self.pendingSpreadMs
+                let total = (accounting ? stageBox.totalMs + ms : ms)
+                    + spreadOwed
+                self.pendingSpreadMs = 0
+                stageBox.totalMs = total
                 self.gpuMsAvg = self.gpuMsAvg == 0 ? total
                     : self.gpuMsAvg + (total - self.gpuMsAvg) * 0.05
+                self.gpuMsPeak = max(total, self.gpuMsPeak * 0.98)
+                self.gpuPresentMsPeak = max(total - spreadOwed,
+                    self.gpuPresentMsPeak * 0.98)
+                self.notePeakPass("present-total",
+                                  total - spreadOwed,
+                                  "present total (Stats off, no per-pass split): \(presentWork)")
+                if let (wait, idle) = stageBox.waitIdleMs() {
+                    self.gpuWaitMsAvg = self.gpuWaitMsAvg == 0 ? wait
+                        : self.gpuWaitMsAvg
+                            + (wait - self.gpuWaitMsAvg) * 0.05
+                    self.gpuIdleMsAvg = self.gpuIdleMsAvg == 0 ? idle
+                        : self.gpuIdleMsAvg
+                            + (idle - self.gpuIdleMsAvg) * 0.05
+                }
                 self.gpuStatsLock.unlock()
             }
             cmd.commit()
@@ -8387,28 +13674,50 @@ final class Renderer: NSObject, MTKViewDelegate {
         drawCountWindow += 1
         let drawNow = Date.timeIntervalSinceReferenceDate
         if drawNow - drawWindowStart >= 0.5 {
-            drawFPS = Double(drawCountWindow) / (drawNow - drawWindowStart)
+            let windowSecs = drawNow - drawWindowStart
+            drawFPS = Double(drawCountWindow) / windowSecs
+            // Encode/hit rates over the same window (Stats Cache
+            // rate line): totals cannot distinguish once-per-real
+            // -frame from once-per-draw; per-second can.
+            let counts = [upscaledEncodeCount, upscaledCacheHitCount,
+                          temporalEncodeCount, genSlotBuildCount,
+                          genSlotCacheHitCount]
+            if ratePrevCounts.count == counts.count {
+                func rate(_ i: Int) -> Double {
+                    Double(max(0, counts[i] - ratePrevCounts[i]))
+                        / windowSecs
+                }
+                upscaleEncodePerSec = rate(0)
+                upscaleHitPerSec = rate(1)
+                temporalEncodePerSec = rate(2)
+                genSlotBuildPerSec = rate(3)
+                genSlotHitPerSec = rate(4)
+            }
+            ratePrevCounts = counts
             drawCountWindow = 0; drawWindowStart = drawNow
         }
         let player = self.player // nil in static-image mode
         drawable.addPresentedHandler { [weak self] d in
             guard let self, d.presentedTime > 0 else { return }
+            // Paused draws run at the 15fps energy cap: their
+            // intervals are not vsync evidence.
+            let pausedNow = self.player?.isPaused ?? true
+            self.gpuStatsLock.lock()
             if self.lastPresentedHost > 0 {
                 let dt = d.presentedTime - self.lastPresentedHost
                 if dt > 0.004 && dt < 0.02 {
                     self.refreshInterval += (dt - self.refreshInterval) * 0.1
                 }
-                if dt > 0.001 && dt < 0.1 {
-                    self.gpuStatsLock.lock()
+                if !pausedNow, dt > 0.001 && dt < 0.1 {
                     self.presentedIntervals.append(dt * 1000)
                     if self.presentedIntervals.count > 600 {
                         self.presentedIntervals.removeFirst(
                             self.presentedIntervals.count - 600)
                     }
-                    self.gpuStatsLock.unlock()
                 }
             }
             self.lastPresentedHost = d.presentedTime
+            self.gpuStatsLock.unlock()
         }
         let clock = player.map { presentationClock(player: $0) } ?? 0
         // Seek/track-reset epoch changed: invalidate everything that
@@ -8514,8 +13823,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 awaitingCompleteFrame = true
             }
             if sizeChanged {
-                scaler = nil; temporalScaler = nil; chromaTexture = nil
-                depthTexture = nil; motionTexture = nil; interpTexture = nil; needsTemporalReset = true
+                resetScalerHistoriesForTransition()
                 tonemappedCurPTS = -1; tonemappedNextPTS = -1
                 sdrConvertedCurPTS = -1; sdrConvertedNextPTS = -1
             }
@@ -8573,9 +13881,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let staticFrame, srcTexture == nil {
             curFrame = staticFrame
             if upload(staticFrame, into: &srcTexture) { awaitingCompleteFrame = false }
-            scaler = nil; temporalScaler = nil; chromaTexture = nil
-            depthTexture = nil; motionTexture = nil; interpTexture = nil
-            needsTemporalReset = true
+            resetScalerHistoriesForTransition()
         }
         // subtitle overlay
         let sub = player?.subtitleText(clock: clock) ?? ""
@@ -8636,9 +13942,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         // post pass samples input directly at output size.
         scalerBypass = forceScalerBypass
             || (Double(srcTex.width) >= Double(outW) * 0.95 && Double(srcTex.height) >= Double(outH) * 0.95) // near-native: no MetalFX for a few px
-        updateAdaptiveScaler(now: Date.timeIntervalSinceReferenceDate)
-        updateGovernor(now: Date.timeIntervalSinceReferenceDate)
-        if scalerMode == .vtsr && !scalerBypass {
+        refreshMissedVsyncStats(
+            now: Date.timeIntervalSinceReferenceDate)
+        if effectiveScalerMode == .vtsr && !scalerBypass {
             maybeComputeVTSR(outW: outW, outH: outH)
         }
         // Final-frame cache eligibility: paused/static always (alpha and
@@ -8658,12 +13964,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             pausedOrStatic ? "\(nextFrameData?.pts ?? -1)" : "-",
             pausedOrStatic ? String(format: "%.4f", clock) : "-",
             "\(smoothMode)", postProfile.rawValue,
-            "\(effectiveScalerMode)", "\(adaptiveSpatialActive)", "\(scalerBypass)",
+            "\(effectiveScalerMode)", "\(scalerBypass)",
             "\(drawW)x\(drawH)", "\(outW)x\(outH)+\(offX)+\(offY)",
             "\(srcTex.width)x\(srcTex.height)", "\(srcTex.pixelFormat.rawValue)",
             "\(flowReady)", "\(pairCut)", "\(edrActive)",
             sdrExpansion.rawValue, effectiveMotionBlur.rawValue,
-            "\(governorEnabled ? governorLevel : -1)",
+            "\(scalerMode)", "\(forceScalerBypass)",
+            "\(vtMatchEnabled)", "\(vtStabStrength)",
+            "\(vtPoolSerial)", vtSRDetailMode.label, bicubicSmoothingLabel,
+            "\(graphEnabled)", "\(edrEnabled)",
+            templateMode.rawValue, appliedTemplateName,
+            "\(postProfile.params.chroma)", "\(postProfile.params.grain)",
+            "\(curFrame!.generation)", "\(seekGeneration)",
         ].joined(separator: "|") : nil
         // Paused Temporal/grain: let ~8 draws (67ms) accumulate/animate
         // before freezing into the cache, so paused quality is unchanged.
@@ -8726,14 +14038,37 @@ final class Renderer: NSObject, MTKViewDelegate {
             if needsTemporal {
             // Temporal scaler: video has no depth/motion, so feed constant
             // depth + zero motion; accumulation still stabilises edges/shimmer.
-            let tDesc = MTLFXTemporalScalerDescriptor()
-            tDesc.inputWidth = srcTex.width; tDesc.inputHeight = srcTex.height
-            tDesc.outputWidth = outW; tDesc.outputHeight = outH
-            tDesc.colorTextureFormat = desiredScalerFormat
-            tDesc.depthTextureFormat = .r32Float
-            tDesc.motionTextureFormat = .rg16Float
-            tDesc.outputTextureFormat = desiredScalerFormat
-            temporalScaler = tDesc.makeTemporalScaler(device: device)
+            // Depth is a constant 1.0 plane the scaler re-reads every
+            // encode: try r16Float (half the depth read bandwidth of
+            // r32Float at input res) and fall back to r32Float
+            // creation if MetalFX rejects it (documented formats are
+            // depth32Float/r32Float; creation nil = rejected, counted
+            // in Stats/Log, never a stall). Motion stays rg16Float
+            // (documented minimum). Input content is the full input
+            // texture (descriptor input = source size, no dynamic
+            // content properties), so no content-size shrink exists.
+            temporalScaler = nil
+            for depthFmt in [MTLPixelFormat.r16Float, .r32Float] {
+                let tDesc = MTLFXTemporalScalerDescriptor()
+                tDesc.inputWidth = srcTex.width
+                tDesc.inputHeight = srcTex.height
+                tDesc.outputWidth = outW; tDesc.outputHeight = outH
+                tDesc.colorTextureFormat = desiredScalerFormat
+                tDesc.depthTextureFormat = depthFmt
+                tDesc.motionTextureFormat = .rg16Float
+                tDesc.outputTextureFormat = desiredScalerFormat
+                if let created = tDesc.makeTemporalScaler(device: device) {
+                    temporalScaler = created
+                    temporalDepthFormatLabel = depthFmt == .r16Float
+                        ? "r16Float" : "r32Float"
+                    if depthFmt == .r16Float {
+                        temporalDepthSmallCount += 1
+                    } else {
+                        temporalDepthFallbackCount += 1
+                    }
+                    break
+                }
+            }
             if temporalScaler == nil && !temporalFailed {
                 // An rgba16Float (EDR HDR) Temporal failure must not
                 // permanently disable Temporal for SDR bgra8 content.
@@ -8744,7 +14079,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 temporalScaler = nil; depthTexture = nil; motionTexture = nil
             }
           }
-            needsTemporalReset = true
+            armScalerWarmup()
             scalerInW = srcTex.width; scalerInH = srcTex.height
             scalerOutW = outW; scalerOutH = outH
             scalerTextureFormat = desiredScalerFormat
@@ -8766,16 +14101,30 @@ final class Renderer: NSObject, MTKViewDelegate {
                 chromaTexture = nil
             }
           if needsTemporal {
+            let depthFmt: MTLPixelFormat =
+                temporalDepthFormatLabel == "r16Float"
+                ? .r16Float : .r32Float
             let dDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r32Float, width: srcTex.width, height: srcTex.height, mipmapped: false)
+                pixelFormat: depthFmt, width: srcTex.width, height: srcTex.height, mipmapped: false)
             dDesc.usage = [.shaderRead]
             depthTexture = device.makeTexture(descriptor: dDesc)
             if let depthTexture {
-                let depth = [Float](repeating: 1.0, count: srcTex.width * srcTex.height)
-                depth.withUnsafeBytes { raw in
-                    depthTexture.replace(region: MTLRegionMake2D(0, 0, srcTex.width, srcTex.height),
-                                         mipmapLevel: 0, withBytes: raw.baseAddress!,
-                                         bytesPerRow: srcTex.width * 4)
+                if depthFmt == .r16Float {
+                    // half-float 1.0 = 0x3C00
+                    let depth = [UInt16](repeating: 0x3C00,
+                                         count: srcTex.width * srcTex.height)
+                    depth.withUnsafeBytes { raw in
+                        depthTexture.replace(region: MTLRegionMake2D(0, 0, srcTex.width, srcTex.height),
+                                             mipmapLevel: 0, withBytes: raw.baseAddress!,
+                                             bytesPerRow: srcTex.width * 2)
+                    }
+                } else {
+                    let depth = [Float](repeating: 1.0, count: srcTex.width * srcTex.height)
+                    depth.withUnsafeBytes { raw in
+                        depthTexture.replace(region: MTLRegionMake2D(0, 0, srcTex.width, srcTex.height),
+                                             mipmapLevel: 0, withBytes: raw.baseAddress!,
+                                             bytesPerRow: srcTex.width * 4)
+                    }
                 }
             }
             let mDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -8828,26 +14177,53 @@ final class Renderer: NSObject, MTKViewDelegate {
         // while the old path calls them inline on the frame buffer.
         var rootDone = false
         var rootPostInput: MTLTexture? = nil
+        var rootGenBase: MTLTexture? = nil // detail-fused gen slot base (output-sized Spatial)
+        var rootGenDetail: MTLTexture? = nil // gen detail: legacy slot detail, or real cur detail (post-blend)
+        var rootGenDetailNext: MTLTexture? = nil // real next detail (post-blend only)
+        var rootGenDetailAlpha: Float = 0 // exact slot alpha (post-blend)
+        var rootGenDetailStrength: Float = 1 // post-blend strength (Detail0 = 0)
+        var rootGenDetailClamp: Float = 0.08 // post-blend clamp
         rootPathActive = false
+        smoothOffCacheActive = false
         // Shared root context: scaler stage fills, warp stage consumes.
         var rootPair: (c: VideoFrame, n: VideoFrame)? = nil
+        var rootCurBase: MTLTexture? = nil
+        var rootNextBase: MTLTexture? = nil
+        var rootCurChroma: MTLTexture? = nil // chromaCached output (scaler input)
+        var rootNextChroma: MTLTexture? = nil
         var rootUpCur: MTLTexture? = nil
         var rootUpNext: MTLTexture? = nil
         var rootAlpha: Float = 0
         var rootAmt: Float = 0
         var graphPooledWarp: MTLTexture? = nil
         var graphPostEncoded = false
+        var blurAccumFused = false // post kernel wrote accum; skip separate pass
         var rootWarpFusedPending = false // graph: warp deferred into warp+post kernel
         var graphRemaining: [GraphNode]? = nil
-        func graphNodeMs(_ name: String, _ ms: Double) {
+        func graphNodeMs(_ name: String, _ ms: Double,
+                         _ gpuStart: Double, _ gpuEnd: Double,
+                         _ label: String) {
             self.gpuStatsLock.lock()
             stageBox.totalMs += ms
+            stageBox.noteSpan(start: gpuStart, end: gpuEnd)
+            let peakKey = name == "warp+post" ? "present-post"
+                : name == "blurAccum" ? "present-blur"
+                : "present-\(name)"
+            self.notePeakPass(peakKey, ms,
+                              "present graph \(name): \(label)")
             if stageTiming {
                 let stage = name == "blurAccum" ? "blur"
                     : name == "warp+post" ? "post" : name
                 let prev = self.gpuStageMsAvg[stage] ?? 0
                 self.gpuStageMsAvg[stage] = prev == 0 ? ms
                     : prev + (ms - prev) * 0.05
+                self.gpuStageMsPeak[stage] = max(ms,
+                    (self.gpuStageMsPeak[stage] ?? 0) * 0.98)
+                // Accum cost is inside warp+post now; a stale blur
+                // EMA would double-count in the GPU passes line.
+                if name == "warp+post", blurAccumFused {
+                    self.gpuStageMsAvg["blur"] = 0
+                }
             }
             self.gpuStatsLock.unlock()
         }
@@ -8855,7 +14231,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         // blur mix fused in-line (blurState alpha/prev), straight to
         // the drawable. Returns false only if no encoder/pipeline.
         func encodePost(cmd: MTLCommandBuffer, postInput: MTLTexture) -> Bool {
-            guard let postPipeline else { return false }
+            // Fused accum variant when blur is on: writes half-res
+            // accum from the tile, no drawable read-back pass.
+            let fusedAccum = blurState != nil && postAccumPipeline != nil
+                && !blurAccumFused
+            guard let postPipeline = fusedAccum ? postAccumPipeline
+                                                 : postPipeline
+            else { return false }
             struct PostUniforms { var offset: SIMD2<Int32>; var outSize: SIMD2<Int32>
                                   var sharpenAmt: Float; var debandAmt: Float
                                   var sigmoidAmt: Float; var grainAmt: Float
@@ -8868,8 +14250,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             let postEDRMode: Float = !edrActive ? 0
                 : (postInput.pixelFormat == .rgba16Float
                    && curFrame?.isHDR == true) ? 2 : 1
-            let expandPeak: Float = sdrExpansionActive
-                ? sdrExpansion.peak(headroom: edrHeadroom) : 0
+            let expandPeak: Float = appliedExpansionPeak()
             guard let enc = cmd.makeComputeCommandEncoder() else { return false }
             var uniforms = PostUniforms(offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
                                         outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
@@ -8885,17 +14266,32 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(postInput, index: 0)
             enc.setTexture(drawable.texture, index: 1)
             enc.setTexture(blurState?.prev ?? postInput, index: 2)
+            if dummyAccumTexture == nil {
+                dummyAccumTexture = makeBGRAtexture(width: 1, height: 1)
+            }
+            enc.setTexture(blurState?.accum ?? dummyAccumTexture, index: 3)
             enc.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.size, index: 0)
-            enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            // Threadgroups (not dispatchThreads): accum tile barriers
+            // need every thread in the group, incl. odd-size edges.
+            enc.dispatchThreadgroups(
+                MTLSize(width: (outW + 15) / 16, height: (outH + 15) / 16, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
+            if fusedAccum {
+                blurAccumFused = true
+                accumIndex = 1 - accumIndex // written slot is next prev
+            }
             return true
         }
 
         // Graph warp+post: post kernel sampling upCur/upNext with
         // flow/alpha/occlusion directly (tiled), no warpTexture.
         func encodeWarpPost(cmd: MTLCommandBuffer) -> Bool {
-            guard let warpPostPipeline, let (c, n) = rootPair,
+            let fusedAccum = blurState != nil
+                && warpPostAccumPipeline != nil && !blurAccumFused
+            guard let warpPostPipeline = fusedAccum
+                    ? warpPostAccumPipeline : warpPostPipeline,
+                  let (c, n) = rootPair,
                   let upCur = rootUpCur, let upNext = rootUpNext,
                   upCur.width == outW, upCur.height == outH,
                   upNext.width == outW, upNext.height == outH,
@@ -8908,11 +14304,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                                       var edrMode: Float; var expandPeak: Float
                                       var blurAlpha: Float; var pad: Float
                                       var alpha: Float; var useFlow: Int32
-                                      var scaleX: Float; var scaleY: Float }
+                                      var scaleX: Float; var scaleY: Float
+                                      var pad2: Int32 }
             let pp = effectivePostParams
-            let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
+            let useFlow = (isFlowMode || isGeneratedMode)
+                && flowTexture != nil
                 && flowReadyPair != nil
                 && flowReadyPair! == (c.pts, n.pts) && !pairCut
+                && seekWarmupAllowsGen(c, n, countBlend: false)
             var uniforms = WarpPostUniforms(
                 offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
                 outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
@@ -8921,27 +14320,110 @@ final class Renderer: NSObject, MTKViewDelegate {
                 ditherAmt: pp.dither,
                 seed: Float(frameIndex % 1024) * 17.0,
                 edrMode: edrActive ? 1 : 0, // SDR gamma input (graph = SDR root)
-                expandPeak: sdrExpansionActive
-                    ? sdrExpansion.peak(headroom: edrHeadroom) : 0,
+                expandPeak: appliedExpansionPeak(),
                 blurAlpha: blurState?.alpha ?? 0, pad: 0,
                 alpha: rootAlpha, useFlow: useFlow ? 1 : 0,
                 scaleX: Float(outW) / Float(srcTex.width),
-                scaleY: Float(outH) / Float(srcTex.height))
+                scaleY: Float(outH) / Float(srcTex.height),
+                pad2: 0)
             enc.setComputePipelineState(warpPostPipeline)
             enc.setTexture(upCur, index: 0)
             enc.setTexture(upNext, index: 1)
             enc.setTexture(flowTexture ?? upNext, index: 2)
             enc.setTexture(drawable.texture, index: 3)
             enc.setTexture(blurState?.prev ?? upCur, index: 4)
+            if dummyAccumTexture == nil {
+                dummyAccumTexture = makeBGRAtexture(width: 1, height: 1)
+            }
+            enc.setTexture(blurState?.accum ?? dummyAccumTexture, index: 5)
+            enc.setTexture(upCur, index: 6) // gen detail inputs, unused in warp variant
+            enc.setTexture(upNext, index: 7)
+            enc.setTexture(upNext, index: 8)
             enc.setBytes(&uniforms, length: MemoryLayout<WarpPostUniforms>.size, index: 0)
             enc.dispatchThreadgroups(
                 MTLSize(width: (outW + 15) / 16, height: (outH + 15) / 16, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
+            if fusedAccum {
+                blurAccumFused = true
+                accumIndex = 1 - accumIndex
+            }
             if !loggedWarpPost {
                 loggedWarpPost = true
                 print("RyuMetal graph warp+post fused active \(outW)x\(outH) flow=\(useFlow) (no warpTexture)")
                 fflush(stdout)
+            }
+            return true
+        }
+        // Detail-fused post: post tile samples gen base + detail
+        // directly, no materialised 4K gen slot. Same post chain,
+        // blur mix and fused accum as encodeWarpPost/encodePost.
+        // detailNext != nil: post-blend cached real-frame detail
+        // at detailAlpha with strength/clamp (Detail0: strength
+        // 0). detailNext == nil: legacy per-slot detail texture.
+        func encodeGenDetailPost(cmd: MTLCommandBuffer,
+                                 base: MTLTexture,
+                                 detail: MTLTexture,
+                                 detailNext: MTLTexture? = nil,
+                                 detailAlpha: Float = 0,
+                                 detailStrength: Float = 1,
+                                 detailClamp: Float = 0.08) -> Bool {
+            let fusedAccum = blurState != nil
+                && genDetailPostAccumPipeline != nil && !blurAccumFused
+            guard let pipeline = fusedAccum
+                    ? genDetailPostAccumPipeline : genDetailPostPipeline,
+                  let enc = cmd.makeComputeCommandEncoder()
+            else { return false }
+            struct WarpPostUniforms { var offset: SIMD2<Int32>; var outSize: SIMD2<Int32>
+                                      var sharpenAmt: Float; var debandAmt: Float
+                                      var sigmoidAmt: Float; var grainAmt: Float
+                                      var ditherAmt: Float; var seed: Float
+                                      var edrMode: Float; var expandPeak: Float
+                                      var blurAlpha: Float; var pad: Float
+                                      var alpha: Float; var useFlow: Int32
+                                      var scaleX: Float; var scaleY: Float
+                                      var pad2: Int32 }
+            let pp = effectivePostParams
+            var uniforms = WarpPostUniforms(
+                offset: SIMD2<Int32>(Int32(offX), Int32(offY)),
+                outSize: SIMD2<Int32>(Int32(outW), Int32(outH)),
+                sharpenAmt: pp.sharpen, debandAmt: pp.deband,
+                sigmoidAmt: pp.sigmoid, grainAmt: pp.grain,
+                ditherAmt: pp.dither,
+                seed: Float(frameIndex % 1024) * 17.0,
+                edrMode: edrActive ? 1 : 0, // SDR gamma input (root path)
+                expandPeak: appliedExpansionPeak(),
+                blurAlpha: blurState?.alpha ?? 0,
+                pad: detailNext != nil ? 1 : 0,
+                alpha: detailAlpha, useFlow: 0,
+                scaleX: detailStrength, scaleY: detailClamp,
+                pad2: 0)
+            enc.setComputePipelineState(pipeline)
+            enc.setTexture(base, index: 0) // warp inputs unused in gen variant
+            enc.setTexture(detail, index: 1)
+            enc.setTexture(detail, index: 2)
+            enc.setTexture(drawable.texture, index: 3)
+            enc.setTexture(blurState?.prev ?? base, index: 4)
+            if dummyAccumTexture == nil {
+                dummyAccumTexture = makeBGRAtexture(width: 1, height: 1)
+            }
+            enc.setTexture(blurState?.accum ?? dummyAccumTexture, index: 5)
+            enc.setTexture(base, index: 6)
+            enc.setTexture(detail, index: 7)
+            enc.setTexture(detailNext ?? detail, index: 8)
+            enc.setBytes(&uniforms, length: MemoryLayout<WarpPostUniforms>.size, index: 0)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (outW + 15) / 16, height: (outH + 15) / 16, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.endEncoding()
+            if fusedAccum {
+                blurAccumFused = true
+                accumIndex = 1 - accumIndex
+            }
+            genDetailFusedPostCount += 1
+            if detailNext != nil {
+                genDetailPostBlendCount += 1
+                if detailStrength == 0 { postDetailSkipCount += 1 }
             }
             return true
         }
@@ -8959,6 +14441,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             else { return false }
             let interval = n.pts - c.pts
             guard interval > 0.001 && interval < 0.25 else { return false }
+            // Cache identity first: any change invalidates both
+            // slots before base/chroma production, so the fused
+            // planar+chroma pre-populate below sees final cache
+            // state (it used to run after baseFor, which would
+            // have reset a just-fused chroma marker).
+            let key = "\(seekGeneration)|\(srcTex.width)x\(srcTex.height)"
+                + "|\(outW)x\(outH)|\(effectiveScalerMode)"
+                + "|\(postProfile.params.chroma)"
+                + (effectiveScalerMode == .vtsr
+                   ? "|\(vtSRDetailMode.label)|\(bicubicSmoothingLabel)" : "")
+            let cacheKeyChanged = key != upscaledCacheKey
+            if cacheKeyChanged {
+                upscaledCacheKey = key
+                upscaledCurPTS = -1; upscaledNextPTS = -1
+                realDetailCurPTS = -1; realDetailNextPTS = -1
+                realDetailKey = ""
+                chromaCurPTS = -1; chromaNextPTS = -1
+                if effectiveScalerMode == .temporal { needsTemporalReset = true }
+            }
+            // VT-SR feeds on original NV12 (ML chroma), so
+            // the Anime chroma pre-pass would be wasted work.
+            let amt: Float = effectiveScalerMode == .vtsr
+                ? 0 : postProfile.params.chroma
             // Base BGRA textures for both real frames.
             var curBase: MTLTexture? = nil
             var nextBase: MTLTexture? = nil
@@ -8967,62 +14472,174 @@ final class Renderer: NSObject, MTKViewDelegate {
                sdrPlanarPipeline != nil {
                 ensureBGRAtexture(&hdrOutTexture, width: srcTex.width, height: srcTex.height)
                 ensureBGRAtexture(&hdrNextTexture, width: srcTex.width, height: srcTex.height)
-                if let hdrOutTexture, let hdrNextTexture {
-                    if sdrConvertedCurPTS != c.pts {
-                        sdrConvertedCurPTS = c.pts
-                        encodeSDRPlanar(cmd, y: yTexture, uv: uvTexture,
-                                        out: hdrOutTexture, frame: c)
+                // VT conversion match first: in Smooth VT with a
+                // 10-bit source, real bases (scaler input AND
+                // exact-blend endpoints) come from the same 8-bit
+                // NV12+dither roundtrip gen phases take, not
+                // straight from P010. The raw SDR convert is only
+                // encoded when match is off/inapplicable/fails --
+                // it used to run every pair and be discarded when
+                // match succeeded (wasted native pass on the
+                // scaler-peak draw, all scaler modes).
+                let tenBit = c.pixelFormat
+                    == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    || c.pixelFormat
+                    == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                func baseFor(_ frame: VideoFrame, y: MTLTexture,
+                             uv: MTLTexture, next: Bool) -> MTLTexture? {
+                    // Raw convert skipped for this frame, once
+                    // per frame however the matched base arrived
+                    // (fused encode, upcoming adoption, cache hit,
+                    // quantize here). Counting only a quantize
+                    // inside vtMatchedBase went stale when the
+                    // fused/upcoming paths started supplying the
+                    // base: Stats read ~0 skips while every frame
+                    // skipped the raw pass. No count if a raw
+                    // base for this PTS already exists either slot.
+                    func noteRawConvertSkipped() {
+                        // baseFor runs every draw for cur+next;
+                        // a small FIFO of recent keys counts each
+                        // frame once across its next->cur carry.
+                        let key = "\(frame.generation)|\(frame.pts)"
+                        guard !rawConvertSkippedKeys.contains(key)
+                        else { return }
+                        rawConvertSkippedKeys.append(key)
+                        if rawConvertSkippedKeys.count > 4 {
+                            rawConvertSkippedKeys.removeFirst()
+                        }
+                        if sdrConvertedCurPTS != frame.pts,
+                           sdrConvertedNextPTS != frame.pts {
+                            rawConvertSkippedCount += 1
+                        }
                     }
-                    if sdrConvertedNextPTS != n.pts {
-                        sdrConvertedNextPTS = n.pts
-                        encodeSDRPlanar(cmd, y: nextYTexture, uv: nextUVTexture,
-                                        out: hdrNextTexture, frame: n)
+                    // Adopt off-present precomputed upcoming base;
+                    // register it in the carry slot so next pair's
+                    // cur reuses it instead of reconverting.
+                    if upcomingValid(frame), upcomingBasePTS == frame.pts,
+                       let ub = upcomingBaseTexture,
+                       ub.width == frame.width,
+                       ub.height == frame.height {
+                        if upcomingBaseMatched {
+                            noteRawConvertSkipped()
+                            if next {
+                                vtMatchNextTexture = ub
+                                vtMatchNextPTS = frame.pts
+                            } else {
+                                vtMatchCurTexture = ub
+                                vtMatchCurPTS = frame.pts
+                            }
+                        } else if next {
+                            hdrNextTexture = ub
+                            sdrConvertedNextPTS = frame.pts
+                        } else {
+                            hdrOutTexture = ub
+                            sdrConvertedCurPTS = frame.pts
+                        }
+                        // Opposite slot may label same PTS with a
+                        // different (stale) texture after the swap.
+                        if next {
+                            if sdrConvertedCurPTS == frame.pts { sdrConvertedCurPTS = -1 }
+                            if vtMatchCurPTS == frame.pts { vtMatchCurPTS = -1 }
+                        } else {
+                            if sdrConvertedNextPTS == frame.pts { sdrConvertedNextPTS = -1 }
+                            if vtMatchNextPTS == frame.pts { vtMatchNextPTS = -1 }
+                        }
+                        upcomingBaseTexture = nil
+                        upcomingBasePTS = -1
+                        upcomingBaseMatched = false
+                        return ub
                     }
-                    curBase = hdrOutTexture; nextBase = hdrNextTexture
+                    if vtMatchEnabled, smoothMode == .vt, tenBit {
+                        if let matched = vtMatchedBase(
+                               cmd: cmd, frame: frame, y: y,
+                               uv: uv, next: next) {
+                            noteRawConvertSkipped()
+                            return matched
+                        }
+                    }
+                    // Cross-slot carry for the raw base (the
+                    // swap vtMatchedBase/chromaCached already
+                    // had; tryFused swaps earlier on the root
+                    // path, this covers amt0/match-fail here):
+                    // frame prepared as next, now cur, reuses
+                    // its convert instead of re-encoding.
+                    if (next && sdrConvertedCurPTS == frame.pts
+                            && sdrConvertedNextPTS != frame.pts)
+                        || (!next && sdrConvertedNextPTS == frame.pts
+                            && sdrConvertedCurPTS != frame.pts) {
+                        swap(&hdrOutTexture, &hdrNextTexture)
+                        swap(&sdrConvertedCurPTS, &sdrConvertedNextPTS)
+                    }
+                    if next {
+                        guard let hdrNextTexture else { return nil }
+                        if sdrConvertedNextPTS != frame.pts {
+                            sdrConvertedNextPTS = frame.pts
+                            encodeSDRPlanar(cmd, y: y, uv: uv,
+                                            out: hdrNextTexture,
+                                            frame: frame)
+                        }
+                        return hdrNextTexture
+                    }
+                    guard let hdrOutTexture else { return nil }
+                    if sdrConvertedCurPTS != frame.pts {
+                        sdrConvertedCurPTS = frame.pts
+                        encodeSDRPlanar(cmd, y: y, uv: uv,
+                                        out: hdrOutTexture, frame: frame)
+                    }
+                    return hdrOutTexture
                 }
+                // Fused planar(+match quantize)+chroma when
+                // both caches miss; baseFor/chromaCached then
+                // hit. Partial hit = counted fallback inside.
+                _ = tryFusedRealBaseChroma(
+                    cmd: cmd, frame: c, y: yTexture, uv: uvTexture,
+                    next: false, upcoming: false, amt: amt)
+                _ = tryFusedRealBaseChroma(
+                    cmd: cmd, frame: n, y: nextYTexture,
+                    uv: nextUVTexture, next: true,
+                    upcoming: false, amt: amt)
+                curBase = baseFor(c, y: yTexture, uv: uvTexture,
+                                  next: false)
+                nextBase = baseFor(n, y: nextYTexture,
+                                   uv: nextUVTexture, next: true)
             } else if !c.planarSDR, !n.planarSDR,
                       srcTex.pixelFormat == .bgra8Unorm,
                       let nextTexture, nextTexture.pixelFormat == .bgra8Unorm {
                 curBase = srcTex; nextBase = nextTexture
             }
             guard let curBase, let nextBase else { return false }
-            // Cache identity: any change invalidates both slots.
-            let key = "\(seekGeneration)|\(srcTex.width)x\(srcTex.height)"
-                + "|\(outW)x\(outH)|\(effectiveScalerMode)"
-                + "|\(postProfile.params.chroma)"
-            if key != upscaledCacheKey {
-                upscaledCacheKey = key
-                upscaledCurPTS = -1; upscaledNextPTS = -1
-                chromaCurPTS = -1; chromaNextPTS = -1
-                if effectiveScalerMode == .temporal { needsTemporalReset = true }
-            }
-            // VT-SR feeds on original NV12 (ML chroma), so
-            // the Anime chroma pre-pass would be wasted work.
-            let amt: Float = effectiveScalerMode == .vtsr
-                ? 0 : postProfile.params.chroma
             // Cur before next: Temporal accumulation in PTS order.
             guard let curIn = chromaCached(cmd: cmd, frame: c, base: curBase,
                                         amt: amt, next: false),
                let nextIn = chromaCached(cmd: cmd, frame: n, base: nextBase,
                                          amt: amt, next: true),
                let upCur = upscaledCached(cmd: cmd, frame: c, input: curIn,
-                                          outW: outW, outH: outH, next: false),
+                                          outW: outW, outH: outH, next: false,
+                                          detailReset: cacheKeyChanged),
                let upNext = upscaledCached(cmd: cmd, frame: n, input: nextIn,
-                                           outW: outW, outH: outH, next: true) else { return false }
+                                           outW: outW, outH: outH, next: true,
+                                           detailReset: pairCut) else { return false }
             // Alpha on the vsync grid, monotonic within pair
-            // (same rule as the old interp path).
+            // (same rule as the old interp path). Never backwards:
+            // the old lastAlpha<1 guard let alpha fall 1.0 -> 0.8
+            // within a pair on a clock step back (audit
+            // 2026-12-28); at lastAlpha 1 the bump clamps to 1.
+            // Reset on new pair (pair key) and seek/open (nil).
             let steps = max(1, Int((interval / refreshInterval).rounded()))
             let k = Int(((clock - c.pts) / refreshInterval).rounded())
             var alphaD = Double(min(steps, max(0, k))) / Double(steps)
             if let lp = lastAlphaPair, lp == (c.pts, n.pts),
                !(player?.isPaused ?? true),
-               alphaD <= lastAlpha, lastAlpha < 1 {
+               alphaD <= lastAlpha {
                 alphaD = min(1, lastAlpha + 1.0 / Double(steps))
             }
             lastAlphaPair = (c.pts, n.pts); lastAlpha = alphaD
             var alpha = Float(alphaD)
             if pairCut { alpha = alpha < 0.5 ? 0 : 1 }
             rootPair = (c, n)
+            rootCurBase = curBase; rootNextBase = nextBase
+            rootCurChroma = amt > 0 ? curIn : nil
+            rootNextChroma = amt > 0 ? nextIn : nil
             rootUpCur = upCur; rootUpNext = upNext
             rootAlpha = alpha; rootAmt = amt
             return true
@@ -9034,15 +14651,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             else { return false }
             let alpha = rootAlpha
             let amt = rootAmt
+            if pairCut { genDetailSmoothValid = false } // no EMA across a cut
             // Generated modes (VT/RIFE): present the
-            // nearest generated phase; alpha edges use the
+            // exact-alpha generated frame; alpha edges use the
             // cached upscaled real frames. Cache miss /
             // unavailable / error falls through to the warp
             // below: Blend normally, Flow only if the
             // generated path hard-failed (maybeComputeFlow
             // gate) -- Vision flow no longer runs behind a
             // working VT/RIFE.
-            if isGeneratedMode, !pairCut, alpha > 0.001, alpha < 0.999 {
+            if isGeneratedMode, !pairCut,
+               alpha > 0.001, alpha < 0.999,
+               seekWarmupAllowsGen(c, n) {
                 var generatedInput: MTLTexture? = nil
                 if alpha < 0.125 {
                     generatedInput = upCur
@@ -9053,34 +14673,189 @@ final class Renderer: NSObject, MTKViewDelegate {
                     genLock.lock()
                     let buffers = genCache[genKey]
                     genLock.unlock()
-                    if let buffers, buffers.count == 3 {
-                        // Nearest phase: .2->.25 .4/.6->.5 .8->.75
-                        let phaseIdx = alpha < 0.375 ? 0 : alpha < 0.625 ? 1 : 2
-                        // Buffer dims: VT may generate at
-                        // <=1920 wide from a wider source.
-                        let genW = CVPixelBufferGetWidth(buffers[phaseIdx])
-                        let genH = CVPixelBufferGetHeight(buffers[phaseIdx])
-                        let upKey = "\(genKey)|\(genW)x\(genH)|\(outW)x\(outH)|\(amt)"
+                    if let buffers, buffers.count >= 3 {
+                        // Exact-alpha slot (.2/.4/.6/.8): VT quarters
+                        // blended, RIFE exact phases. Cached per slot.
+                        let phaseIdx = Self.slotIndex(alpha)
+                        let genW = CVPixelBufferGetWidth(buffers[0])
+                        let genH = CVPixelBufferGetHeight(buffers[0])
+                        let upKey = "\(genKey)|vt|\(genW)x\(genH)|\(amt)|\(genTierKey)|\(outW)x\(outH)"
                         if upKey != genUpscaledKey {
                             genUpscaledKey = upKey
-                            genUpscaledTextures = [nil, nil, nil]
+                            genUpscaledTextures = [nil, nil, nil, nil]
+                            genSlotBaseTextures = [nil, nil, nil, nil]
+                            genSlotDetailTextures = [nil, nil, nil, nil]
                         }
-                        if let cached = genUpscaledTextures[phaseIdx],
+                        // Detail plan for this pair. Post-blend:
+                        // cached real-frame detail blended at the
+                        // exact slot alpha in the post tile (no
+                        // per-slot extract, no mip chain). Raw
+                        // pair (Raw test mode, or stabilisation
+                        // fallback) keeps legacy per-slot 50% +
+                        // EMA extract. Detail0: strength 0, base
+                        // only, no extract at all.
+                        let isVTSR = effectiveScalerMode == .vtsr
+                        let stabilizedPair = isVTSR
+                            && upscaledCurStabilized
+                            && upscaledNextStabilized
+                        // Detail0 is only the VT-SR test mode
+                        // (strength 0, dummy detail, no extract).
+                        let detail0 = isVTSR
+                            && vtSRDetailMode == .detail0
+                        let rawPair = isVTSR && !stabilizedPair
+                            && !detail0
+                        // Reduced detail strength (2026-12-28):
+                        // the gen base is now a Spatial upscale
+                        // carrying its own scaler HF, so transferred
+                        // detail only tops up the Temporal/VT-SR vs
+                        // Spatial difference. Spatial mode needs the
+                        // least (base scaler == real scaler).
+                        let detailStrength: Float = detail0 ? 0
+                            : stabilizedPair ? vtSRDetailMode.strength
+                            : isVTSR ? 0.25
+                            : effectiveScalerMode == .temporal ? 0.40
+                            : 0.20
+                        let detailClamp: Float = rawPair ? 0.03 : 0.05
+                        var postBlendDetail: (cur: MTLTexture,
+                                              next: MTLTexture)? = nil
+                        if genDetailPostPipeline != nil, !rawPair,
+                           upCur.pixelFormat == .bgra8Unorm,
+                           upNext.pixelFormat == .bgra8Unorm {
+                            if detail0 {
+                                // Strength 0: samples are ignored,
+                                // pair textures are dummies.
+                                postBlendDetail = (upCur, upNext)
+                            } else if realDetailExtractPipeline != nil {
+                                let dKey = "\(upscaledCacheKey)"
+                                    + "|\(vtSRDetailMode.label)"
+                                if dKey != realDetailKey {
+                                    realDetailKey = dKey
+                                    realDetailCurPTS = -1
+                                    realDetailNextPTS = -1
+                                }
+                                if let dc = ensureRealDetail(
+                                       cmd: cmd, frame: c,
+                                       upTex: upCur, next: false),
+                                   let dn = ensureRealDetail(
+                                       cmd: cmd, frame: n,
+                                       upTex: upNext, next: true) {
+                                    postBlendDetail = (dc, dn)
+                                }
+                            }
+                        }
+                        func setRootGenPostBlend(base: MTLTexture) {
+                            guard let pb = postBlendDetail else { return }
+                            rootGenBase = base
+                            // Detail0 strength is 0: sample the
+                            // Spatial base as dummy instead of
+                            // re-reading the 4K pair in the tile.
+                            rootGenDetail = detail0 ? base : pb.cur
+                            rootGenDetailNext = detail0 ? base : pb.next
+                            rootGenDetailAlpha = alpha
+                            rootGenDetailStrength = detailStrength
+                            rootGenDetailClamp = detailClamp
+                        }
+                        if genDetailPostPipeline != nil,
+                           let base = genSlotBaseTextures[phaseIdx],
+                           base.width == outW && base.height == outH,
+                           postBlendDetail != nil
+                            || (genSlotDetailTextures[phaseIdx] != nil
+                                && genSlotDetailTextures[phaseIdx]!.width
+                                    == max(1, outW / 2)
+                                && genSlotDetailTextures[phaseIdx]!.height
+                                    == max(1, outH / 2)) {
+                            // Cached slot base: Spatial output-
+                            // sized (post 1:1; bicubic-softened
+                            // at build time when on), no
+                            // re-encode/re-soften on repeat draws.
+                            genSlotCacheHitCount += 1
+                            if let slotDetail =
+                                   genSlotDetailTextures[phaseIdx],
+                               slotDetail.width == max(1, outW / 2),
+                               slotDetail.height == max(1, outH / 2) {
+                                // Pre-blended slot detail: post
+                                // samples one detail texture.
+                                rootGenBase = base
+                                rootGenDetail = slotDetail
+                                rootGenDetailNext = nil
+                            } else if postBlendDetail != nil {
+                                setRootGenPostBlend(base: base)
+                            } else {
+                                rootGenBase = base
+                                rootGenDetail =
+                                    genSlotDetailTextures[phaseIdx]
+                            }
+                        } else if let cached = genUpscaledTextures[phaseIdx],
                            cached.width == outW, cached.height == outH {
+                            genSlotCacheHitCount += 1
                             generatedInput = cached
-                        } else if let genTex = generatedSDRTexture(
-                            cmd: cmd, c: c, n: n, alpha: alpha) {
-                            // Chroma (Anime) then Spatial
-                            // upscale once per phase per pair;
-                            // Spatial avoids polluting the
-                            // Temporal history with generated
-                            // frames. CVTexture ref is kept
-                            // alive by the command buffer's
-                            // retained pixel buffers below via
-                            // genCache (buffers stay cached).
+                        } else {
+                            genSlotBuildCount += 1
+                            ensureBGRAtexture(
+                                &genSlotBaseTextures[phaseIdx],
+                                width: outW, height: outH)
+                            let genResult: (tex: MTLTexture?,
+                                            chromaDone: Bool,
+                                            stabDone: Bool) =
+                                genSlotBaseTextures[phaseIdx] == nil
+                                ? (nil, false, false)
+                                : generatedSDRTexture(
+                                cmd: cmd, c: c, n: n, alpha: alpha,
+                                realCur: rootCurBase, realNext: rootNextBase,
+                                chromaAmt: amt,
+                                realCurChroma: rootCurChroma,
+                                realNextChroma: rootNextChroma,
+                                chromaPreBlend: amt > 0,
+                                vtStabCur: rootCurBase,
+                                vtStabNext: rootNextBase,
+                                vtStabSeekGeneration:
+                                    smoothMode == .vt
+                                    ? seekGeneration : nil)
+                            if let slotBase = genSlotBaseTextures[phaseIdx],
+                               let genTex = genResult.tex {
+                            // Build the slot once per pair: native
+                            // exact-alpha blend (chroma pre-blend
+                            // when it could, genChromaFused) into
+                            // scratch, then Spatial-upscale that
+                            // base to OUTPUT size into the cached
+                            // slot texture below, so post reads gen
+                            // exactly like a real scaler-output
+                            // frame (1:1) with reduced-strength
+                            // detail on top. The separate chroma
+                            // pass below is the RIFE/fallback path.
+                            // VT gen stabilisation, native-res,
+                            // before chroma/upscale/detail: pull
+                            // the NE gen frame toward the clean
+                            // exact-alpha Blend base + EMA history
+                            // where they differ little (shimmer),
+                            // trust VT where they differ much
+                            // (motion). Normally already fused into
+                            // the phase blend above (one pass,
+                            // genResult.stabDone); this second pass
+                            // is only the counted fallback. Endpoints
+                            // match genTex's domain: chroma'd if
+                            // chroma already ran (pre-blend/fused),
+                            // raw bases if chroma runs below.
+                            // RIFE untouched (no stab context).
+                            var vtStabApplied = genResult.stabDone
                             var scalerIn = genTex
+                            if smoothMode == .vt, !genResult.stabDone {
+                                let stabCur = (amt > 0 && genChromaFused)
+                                    ? rootCurChroma : rootCurBase
+                                let stabNext = (amt > 0 && genChromaFused)
+                                    ? rootNextChroma : rootNextBase
+                                if let stabbed = encodeVTGenStabilize(
+                                    cmd: cmd, vtGen: genTex,
+                                    curBase: stabCur, nextBase: stabNext,
+                                    c: c, n: n, alpha: alpha,
+                                    chromaAmt: amt,
+                                    seekGeneration: seekGeneration) {
+                                    scalerIn = stabbed
+                                    vtStabApplied = true
+                                }
+                            }
                             var chromaOK = true
-                            if amt > 0 {
+                            if amt > 0, !genChromaFused {
                                 if genChromaTexture == nil
                                     || genChromaTexture!.width != genW
                                     || genChromaTexture!.height != genH {
@@ -9091,29 +14866,258 @@ final class Renderer: NSObject, MTKViewDelegate {
                                    let enc = cmd.makeComputeCommandEncoder() {
                                     var a = amt
                                     enc.setComputePipelineState(chromaPipeline)
-                                    enc.setTexture(genTex, index: 0)
+                                    enc.setTexture(scalerIn, index: 0)
                                     enc.setTexture(genChromaTexture, index: 1)
                                     enc.setBytes(&a, length: MemoryLayout<Float>.size, index: 0)
-                                    enc.dispatchThreads(
-                                        MTLSize(width: genW, height: genH, depth: 1),
+                                    enc.dispatchThreadgroups(
+                                        MTLSize(width: (genW + 15) / 16,
+                                                height: (genH + 15) / 16, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
                                     enc.endEncoding()
+                                    chromaTileEncodeCount += 1
                                     scalerIn = genChromaTexture
                                 } else { chromaOK = false }
                             }
-                            if chromaOK,
-                               let slot = encodeVTSpatial(
-                                cmd: cmd, input: scalerIn,
-                                outW: outW, outH: outH,
-                                existing: nil) {
-                                    genUpscaledTextures[phaseIdx] = slot
-                                    generatedInput = slot
+                            // Spatial-upscale the native gen base
+                            // to output size, once per slot/pair,
+                            // into the cached slot texture (repeat
+                            // draws hit the cache above and encode
+                            // nothing). Native==output copies 1:1.
+                            // Spatial unavailable: labelled bilinear
+                            // fallback for this draw only (slot not
+                            // cached, next build retries Spatial).
+                            var genBaseTex = scalerIn
+                            var baseSpatialOK = false
+                            var baseSoftened = false
+                            if chromaOK, genDetailPostPipeline != nil {
+                                if scalerIn.width == outW,
+                                   scalerIn.height == outH,
+                                   scalerIn.pixelFormat == .bgra8Unorm {
+                                    if scalerIn === slotBase {
+                                        baseSpatialOK = true
+                                    } else if let blit = cmd.makeBlitCommandEncoder() {
+                                        blit.copy(from: scalerIn, to: slotBase)
+                                        blit.endEncoding()
+                                        baseSpatialOK = true
+                                    }
+                                } else if let spatial = encodeVTSpatial(
+                                    cmd: cmd, input: scalerIn,
+                                    outW: outW, outH: outH,
+                                    existing: slotBase, genBase: true) {
+                                    genSlotBaseTextures[phaseIdx] = spatial
+                                    genBaseTex = spatial
+                                    genBaseSpatialCount += 1
+                                    baseSpatialOK = true
+                                }
+                                if baseSpatialOK {
+                                    genBaseTex = genSlotBaseTextures[phaseIdx] ?? slotBase
+                                    // Bicubic smoothing: SAME
+                                    // kernel/strength as the real
+                                    // VT-SR slot, once per slot
+                                    // build, before detail top-up
+                                    // in post. Cached with the
+                                    // slot; repeat draws hit the
+                                    // cache and never re-soften.
+                                    if isVTSR && bicubicSmoothingEnabled {
+                                        genBaseTex = encodeBicubicSmoothing(
+                                            cmd: cmd, input: genBaseTex,
+                                            gen: true)
+                                        genSlotBaseTextures[phaseIdx] = genBaseTex
+                                        baseSoftened = true
+                                    }
+                                } else {
+                                    genBaseSpatialFallbackCount += 1
+                                    if isVTSR && bicubicSmoothingEnabled {
+                                        // Bilinear fallback base is
+                                        // not softened; counted so
+                                        // Log shows the mismatch.
+                                        bicubicFallbackCount += 1
+                                    }
+                                    genSlotBaseTextures[phaseIdx] = nil
+                                }
+                            }
+                            if chromaOK {
+                                // Detail transfer (all scaler modes):
+                                // post adds reduced-strength real-pair
+                                // high frequencies onto the Spatial
+                                // gen base in the post tile (real
+                                // detail extracted once per real
+                                // frame, blended at exact alpha in
+                                // post; no mip chain). Any failure
+                                // falls back to plain Spatial gen for
+                                // this phase, never a stall, never a
+                                // second history. VT-SR stabilised
+                                // pair: real detail is already 50% +
+                                // EMA, gen tops up at 50% (no second
+                                // EMA). Raw pair: legacy per-slot
+                                // extract at 25% + EMA. Detail0:
+                                // strength 0, Spatial base only -- now
+                                // a true base-vs-base test.
+                                let phaseAlpha = alpha // exact slot alpha
+                                let wantDetail = (postBlendDetail != nil
+                                    || genDetailPipeline != nil)
+                                    && upCur.pixelFormat == .bgra8Unorm
+                                    && upNext.pixelFormat == .bgra8Unorm
+                                    && scalerIn.pixelFormat == .bgra8Unorm
+                                let detailSmooth = rawPair
+                                if detailSmooth {
+                                    let smoothKey = "\(seekGeneration)|\(outW)x\(outH)|vtsr"
+                                    if smoothKey != genDetailSmoothKey {
+                                        genDetailSmoothKey = smoothKey
+                                        genDetailSmoothValid = false
+                                    }
+                                }
+                                func detailLabel(fused: Bool) -> String {
+                                    let baseLabel = (baseSpatialOK
+                                        ? "Spatial gen base (output-sized, post 1:1 like real)"
+                                            + (baseSoftened
+                                               ? " + bicubic smoothing (same as real VT-SR)"
+                                               : "")
+                                        : "BILINEAR gen base FALLBACK (Spatial unavailable)")
+                                        + (vtStabApplied
+                                           ? ", VT gen stabilised \(vtStabLabel)"
+                                           : "")
+                                    if detail0 {
+                                        return "Detail0 TEST: \(baseLabel), gen detail zero (real detail zero too)"
+                                    }
+                                    let suffix = postBlendDetail != nil
+                                        ? ", real-detail blended in post tile"
+                                        : fused ? ", post-fused" : ""
+                                    if stabilizedPair {
+                                        return "\(baseLabel) + detail from stabilised VT-SR pair, half-res \(vtSRDetailMode.label)\(suffix)"
+                                    }
+                                    if isVTSR {
+                                        return "\(baseLabel) + detail from VT-SR pair, half-res 25% + smoothed (real raw)\(suffix)"
+                                    }
+                                    return effectiveScalerMode == .temporal
+                                        ? "\(baseLabel) + detail from Temporal pair, half-res 40%\(suffix)"
+                                        : "\(baseLabel) + detail from Spatial pair, half-res 20%\(suffix)"
+                                }
+                                var slot: MTLTexture? = nil
+                                var detailFused = false
+                                if wantDetail {
+                                    if postBlendDetail != nil {
+                                        // Detail blended in the post
+                                        // tile at exact alpha (pad>0.5
+                                        // path samples detailCur/
+                                        // detailNext): the old per-slot
+                                        // half-res pre-blend pass is
+                                        // removed -- same strength/
+                                        // clamp math in post, one less
+                                        // pass per slot build, and the
+                                        // blend is no longer requantized
+                                        // to bgra8 before post. Cached
+                                        // slot base is unchanged.
+                                        setRootGenPostBlend(base: genBaseTex)
+                                        genSlotDetailTextures[phaseIdx] = nil
+                                        if !detail0 {
+                                            detailPreblendRemovedCount += 1
+                                        }
+                                        detailFused = true
+                                        genUpscaledTextures[phaseIdx] = nil
+                                        genDetailCount += 1
+                                        lastGenScalerLabel =
+                                            detailLabel(fused: true)
+                                    } else if genDetailPostPipeline != nil {
+                                        ensureBGRAtexture(
+                                            &genSlotDetailTextures[phaseIdx],
+                                            width: max(1, outW / 2),
+                                            height: max(1, outH / 2))
+                                        if let detailTex = genSlotDetailTextures[phaseIdx],
+                                           encodeGenDetailExtract(
+                                            cmd: cmd, upCur: upCur,
+                                            upNext: upNext,
+                                            alpha: phaseAlpha,
+                                            detailTex: detailTex,
+                                            strength: detailStrength,
+                                            clampAmt: detailClamp,
+                                            smooth: detailSmooth,
+                                            curPTS: c.pts,
+                                            nextPTS: n.pts) {
+                                            detailFused = true
+                                            rootGenBase = genBaseTex
+                                            rootGenDetail = detailTex
+                                            genUpscaledTextures[phaseIdx] = nil
+                                            genDetailCount += 1
+                                            lastGenScalerLabel = detailLabel(fused: true)
+                                        }
+                                    }
+                                    if !detailFused,
+                                       let finalTex = makeBGRAtexture(
+                                        width: outW, height: outH),
+                                       encodeGenDetail(
+                                        cmd: cmd, genBase: scalerIn,
+                                        upCur: upCur, upNext: upNext,
+                                        alpha: phaseAlpha, out: finalTex,
+                                        strength: detailStrength,
+                                        clampAmt: detailClamp,
+                                        smooth: detailSmooth,
+                                        curPTS: c.pts,
+                                        nextPTS: n.pts) {
+                                        slot = finalTex
+                                        genDetailCount += 1
+                                        lastGenScalerLabel = detailLabel(fused: false)
+                                    }
+                                    if detailFused || slot != nil {
+                                        if !loggedGenDetail {
+                                            loggedGenDetail = true
+                                            print("RyuMetal gen detail half-res active \(outW)x\(outH) phase=\(phaseAlpha) mode=\(effectiveScalerMode) fused=\(detailFused) stabilizedPair=\(stabilizedPair)")
+                                            fflush(stdout)
+                                        }
+                                    }
+                                    if !detailFused, slot == nil {
+                                        genDetailFallbackCount += 1
+                                        // Reuse the Spatial base
+                                        // already encoded above.
+                                        slot = baseSpatialOK ? genBaseTex
+                                            : encodeGenUpscale(
+                                            cmd: cmd, input: scalerIn,
+                                            outW: outW, outH: outH,
+                                            existing: nil,
+                                            label: "Spatial (detail transfer failed, fallback)")
+                                        if baseSpatialOK {
+                                            lastGenScalerLabel = "Spatial (detail transfer failed, fallback)"
+                                        }
+                                    }
+                                } else {
+                                    genDetailFallbackCount += 1
+                                    slot = baseSpatialOK ? genBaseTex
+                                        : encodeGenUpscale(
+                                        cmd: cmd, input: scalerIn,
+                                        outW: outW, outH: outH,
+                                        existing: nil,
+                                        label: "Spatial (detail transfer unavailable, fallback)")
+                                    if baseSpatialOK {
+                                        lastGenScalerLabel = "Spatial (detail transfer unavailable, fallback)"
+                                    }
+                                }
+                                if detailFused {
+                                    let retainedBuffers = buffers
+                                    cmd.addCompletedHandler { _ in
+                                        _ = retainedBuffers
+                                    }
+                                } else if let slot {
+                                    let slotSoftened = baseSoftened
+                                        && slot === genBaseTex
+                                    let presentedSlot = (isVTSR
+                                        && bicubicSmoothingEnabled
+                                        && !slotSoftened)
+                                        ? encodeBicubicSmoothing(
+                                            cmd: cmd, input: slot,
+                                            gen: true)
+                                        : slot
+                                    genSlotBaseTextures[phaseIdx] = nil
+                                    genSlotDetailTextures[phaseIdx] = nil
+                                    genUpscaledTextures[phaseIdx] = presentedSlot
+                                    generatedInput = presentedSlot
                                     // Keep CVMetalTexture + pixel
                                     // buffers alive until GPU done
                                     let retainedBuffers = buffers
                                     cmd.addCompletedHandler { _ in
                                         _ = retainedBuffers
                                     }
+                                }
+                            }
                             }
                         }
                     } else {
@@ -9122,6 +15126,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 if let generatedInput {
                     rootPostInput = generatedInput
+                    rootDone = true
+                    rootPathActive = true
+                } else if rootGenBase != nil, rootGenDetail != nil {
                     rootDone = true
                     rootPathActive = true
                 }
@@ -9149,37 +15156,26 @@ final class Renderer: NSObject, MTKViewDelegate {
                     warpTexture = makeBGRAtexture(width: outW, height: outH)
                 }
             }
-            if !rootDone, let warpTexture, let outputInterpPipeline,
-               let enc = cmd.makeComputeCommandEncoder() {
-                struct OutInterpUniforms { var alpha: Float; var useFlow: Int32
-                                           var flowScale: Float; var flowSign: Float
-                                           var scaleX: Float; var scaleY: Float
-                                           var pad0: Float; var pad1: Float }
-                let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
+            if !rootDone, let warpTexture {
+                let useFlow = (isFlowMode || isGeneratedMode)
+                    && flowTexture != nil
                     && flowReadyPair != nil
                     && flowReadyPair! == (c.pts, n.pts) && !pairCut
-                var u = OutInterpUniforms(
-                    alpha: alpha, useFlow: useFlow ? 1 : 0,
-                    flowScale: 4.0, flowSign: -1.0,
+                    && seekWarmupAllowsGen(c, n, countBlend: smoothMode == .flow)
+                if encodeOutputWarp(
+                    cmd: cmd, upCur: upCur, upNext: upNext,
+                    flow: flowTexture, useFlow: useFlow, alpha: alpha,
                     scaleX: Float(outW) / Float(srcTex.width),
                     scaleY: Float(outH) / Float(srcTex.height),
-                    pad0: 0, pad1: 0)
-                enc.setComputePipelineState(outputInterpPipeline)
-                enc.setTexture(upCur, index: 0)
-                enc.setTexture(upNext, index: 1)
-                enc.setTexture(flowTexture ?? upNext, index: 2)
-                enc.setTexture(warpTexture, index: 3)
-                enc.setBytes(&u, length: MemoryLayout<OutInterpUniforms>.size, index: 0)
-                enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                enc.endEncoding()
-                rootPostInput = warpTexture
-                rootDone = true
-                rootPathActive = true
-                if !loggedRootPath {
-                    loggedRootPath = true
-                    print("RyuMetal root path: cached upscale \(srcTex.width)x\(srcTex.height)->\(outW)x\(outH) + output warp flow=\(useFlow)")
-                    fflush(stdout)
+                    out: warpTexture) {
+                    rootPostInput = warpTexture
+                    rootDone = true
+                    rootPathActive = true
+                    if !loggedRootPath {
+                        loggedRootPath = true
+                        print("RyuMetal root path: cached upscale \(srcTex.width)x\(srcTex.height)->\(outW)x\(outH) + output warp flow=\(useFlow)")
+                        fflush(stdout)
+                    }
                 }
             }
             return rootDone
@@ -9205,9 +15201,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             // One plan for the whole SDR chain. scaler+warp execute
             // now; warp+post+blur execute at the post point below, after
             // the existing middle segment (frameIndex, postInput
-            // selection) which is a no-op when rootDone. blurMix is
-            // fused into post (mix already in the post kernel): the
-            // executor skips it; blurAccum still runs as its own node.
+            // selection) which is a no-op when rootDone. blurMix and
+            // blurAccum are fused into warp+post (mix + tile 2x2
+            // accum write in the post kernel): executor skips both.
             var graphNodes: [GraphNode] = [
                 GraphNode(name: "scaler", inputs: ["srcCur", "srcNext"],
                           outputs: ["upCur", "upNext"],
@@ -9232,18 +15228,36 @@ final class Renderer: NSObject, MTKViewDelegate {
                           fusableWithNext: blurState != nil, fusedInto: nil,
                           cost: 0.42, quality: 1,
                           execute: { nodeCmd in
+                              if let rootGenBase, let rootGenDetail {
+                                  graphPostEncoded = encodeGenDetailPost(
+                                      cmd: nodeCmd, base: rootGenBase,
+                                      detail: rootGenDetail,
+                                      detailNext: rootGenDetailNext,
+                                      detailAlpha: rootGenDetailAlpha,
+                                      detailStrength: rootGenDetailStrength,
+                                      detailClamp: rootGenDetailClamp)
+                                  if !graphPostEncoded {
+                                      self.accumValid = false
+                                  }
+                                  return graphPostEncoded
+                              }
                               if rootWarpFusedPending {
                                   graphPostEncoded = encodeWarpPost(cmd: nodeCmd)
                                   if graphPostEncoded { return true }
                                   // Fused encode failed: plain post on
                                   // upCur is wrong picture; report miss
-                                  // so blurAccum reseeds, next draw retries.
+                                  // and reseed blur (accum node is fused
+                                  // into this node, so it cannot).
+                                  self.accumValid = false
                                   return false
                               }
                               guard let postInput = rootPostInput
                               else { return false }
                               graphPostEncoded = encodePost(
                                   cmd: nodeCmd, postInput: postInput)
+                              if !graphPostEncoded {
+                                  self.accumValid = false
+                              }
                               return graphPostEncoded }),
             ]
             if let blurState {
@@ -9253,12 +15267,21 @@ final class Renderer: NSObject, MTKViewDelegate {
                     fusableWithNext: false, fusedInto: "warp+post",
                     cost: 0, quality: 1,
                     execute: { _ in true })) // never runs: fused into post
+                // Accum write is fused into warp+post (tile 2x2
+                // average) when both accum pipeline variants exist;
+                // executor skips it and Graph ms shows no stale
+                // blurAccum. Fallback: separate node as before.
+                let accumFusedIntoPost = postAccumPipeline != nil
+                    && warpPostAccumPipeline != nil
+                    && genDetailPostAccumPipeline != nil
                 graphNodes.append(GraphNode(
                     name: "blurAccum", inputs: ["drawableBlurred"],
                     outputs: ["accumNext"],
-                    fusableWithNext: false, fusedInto: nil,
+                    fusableWithNext: false,
+                    fusedInto: accumFusedIntoPost ? "warp+post" : nil,
                     cost: 0.05, quality: 1,
                     execute: { nodeCmd in
+                        if blurAccumFused { return true }
                         if graphPostEncoded {
                             self.encodeAccumUpdate(
                                 cmd: nodeCmd, drawable: drawable.texture,
@@ -9270,11 +15293,32 @@ final class Renderer: NSObject, MTKViewDelegate {
                         return false
                     }))
             }
+            // Peak-pass labels: wrap each node execute with a
+            // counter-delta label (Temporal encode vs hit in
+            // scaler, slot build vs hit in warp, post only in
+            // warp+post), read by the executor before commit.
+            for i in graphNodes.indices {
+                let orig = graphNodes[i].execute
+                let nm = graphNodes[i].name
+                graphNodes[i].execute = { nodeCmd in
+                    let snap = workSnapshot()
+                    let r = orig(nodeCmd)
+                    graphWorkLabels[nm] = workLabel(since: snap,
+                                                   stage: nm)
+                    return r
+                }
+                graphNodes[i].workLabel = {
+                    graphWorkLabels[nm] ?? nm
+                }
+            }
             let graphPlan = frameGraph.plan(graphNodes)
             // Commit prep (letterbox clear etc.) before node buffers:
             // same queue, so commit order is GPU order and the clear
             // cannot land after post. Tail work encodes into fresh.
             graphAccounting = true
+            if stageBox.firstCommit == 0 {
+                stageBox.firstCommit = CACurrentMediaTime()
+            }
             if stageTiming {
                 commitStage(final: false) // currentStage == "prep"
             } else {
@@ -9284,6 +15328,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                     guard let self, ms >= 0, ms < 1000 else { return }
                     self.gpuStatsLock.lock()
                     stageBox.totalMs += ms
+                    stageBox.noteSpan(start: b.gpuStartTime,
+                                      end: b.gpuEndTime)
                     self.gpuStatsLock.unlock()
                 }
                 prep.commit()
@@ -9292,7 +15338,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             graphActiveThisDraw = true
             frameGraph.execute(
                 graphPlan.filter { $0.name == "scaler" || $0.name == "warp" },
-                queue: queue, onNodeMs: graphNodeMs)
+                queue: queue, sharedBuffer: true,
+                device: device, timedShared: stageTiming,
+                onNodeMs: graphNodeMs)
             graphActiveThisDraw = false
             frameGraph.noteActive(rootDone)
             if rootDone {
@@ -9337,8 +15385,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                     let steps = max(1, Int((interval / refreshInterval).rounded()))
                     let k = Int(((clock - c.pts) / refreshInterval).rounded())
                     var alphaD = Double(min(steps, max(0, k))) / Double(steps)
+                    // Monotonic within pair, never backwards
+                    // (1.0 -> 0.8 hole closed; see root path).
                     if let lp = lastAlphaPair, lp == (c.pts, n.pts), !(player?.isPaused ?? true),
-                       alphaD <= lastAlpha, lastAlpha < 1 {
+                       alphaD <= lastAlpha {
                         alphaD = min(1, lastAlpha + 1.0 / Double(steps))
                     }
                     lastAlphaPair = (c.pts, n.pts); lastAlpha = alphaD
@@ -9396,7 +15446,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                         encoded = true
                     }
                     if encoded {
-                        enc.setTexture(blurState?.prev ?? drawable.texture, index: 5)
+                        // Never alias the drawable (write target) as blur prev read.
+                        enc.setTexture(blurState?.prev ?? srcTex, index: 5)
                         hdrData.withUnsafeBytes { raw in
                             enc.setBytes(raw.baseAddress!, length: hdrData.count, index: 0)
                         }
@@ -9411,6 +15462,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         // frame interpolation (Smooth): generate intermediate frame at clock
         var baseTex = srcTex
+        // Cached generated upscale is already output-sized: it goes
+        // straight to post. Routing it through baseTex/scalerInput
+        // fed an output-sized texture into the main Temporal scaler
+        // (descriptor input = source size) on phase-repeat draws:
+        // MetalFX crash + temporal-history pollution (audit).
+        var genPostInput: MTLTexture? = nil
         var interpAlpha: Float = 0
         var vtGeneratedDone = false // VT phase in baseTex (may be downscaled)
         // Fused interp+chroma eligibility: SDR source below output
@@ -9440,9 +15497,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let k = Int(((clock - c.pts) / refreshInterval).rounded())
                 var alphaD = Double(min(steps, max(0, k))) / Double(steps)
                 // Monotonic within a pair: never repeat/go backwards
-                // (duplicate draw or clock step) unless paused.
+                // (duplicate draw or clock step) unless paused. No
+                // lastAlpha<1 exemption: that let 1.0 fall back to
+                // 0.8 within the pair; the bump clamps at 1.
                 if let lp = lastAlphaPair, lp == (c.pts, n.pts), !(player?.isPaused ?? true),
-                   alphaD <= lastAlpha, lastAlpha < 1 {
+                   alphaD <= lastAlpha {
                     alphaD = min(1, lastAlpha + 1.0 / Double(steps))
                 }
                 lastAlphaPair = (c.pts, n.pts); lastAlpha = alphaD
@@ -9462,7 +15521,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 } else if alpha > 0.001 && alpha < 0.999 {
                     var genDone = false
                     if smoothMode == .vt, !c.isHDR,
-                       let genTex = generatedSDRTexture(cmd: cmd, c: c, n: n, alpha: alpha) {
+                       let genTex = generatedSDRTexture(cmd: cmd, c: c, n: n, alpha: alpha).tex {
                         baseTex = genTex // VT generated -> scaler/post below
                         genDone = true; vtGeneratedDone = true
                     } else if interpTexture == nil || interpTexture!.width != srcTex.width
@@ -9474,8 +15533,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                         iDesc.storageMode = .private
                         interpTexture = device.makeTexture(descriptor: iDesc)
                     }
-                    let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
+                    let useFlow = (isFlowMode || isGeneratedMode)
+                        && flowTexture != nil
                         && flowReadyPair != nil && flowReadyPair! == (c.pts, n.pts) && !pairCut
+                        && seekWarmupAllowsGen(c, n, countBlend: smoothMode == .flow)
                     if genDone {
                         // VT frame already in baseTex; skip Blend/Flow
                     } else if let fusedChromaAmt, let chromaTexture,
@@ -9508,7 +15569,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             if let cached = cachedGenUpscaled(
                 c: c, n: n, alpha: interpAlpha, outW: outW, outH: outH,
                 format: hdrIntermediateFormat) {
-                baseTex = cached; vtHDRDone = true
+                genPostInput = cached; vtHDRDone = true
             } else {
                 vtHDRDone = generatedHDRTexture(cmd: cmd, c: c, n: n,
                                                 alpha: interpAlpha, out: &interpTexture)
@@ -9585,9 +15646,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             if let cached = cachedGenUpscaled(
                 c: c, n: n, alpha: interpAlpha, outW: outW, outH: outH,
                 format: .bgra8Unorm) {
-                baseTex = cached; vtSDRDone = true
+                genPostInput = cached; vtSDRDone = true
             } else if let genTex = generatedSDRTexture(
-                cmd: cmd, c: c, n: n, alpha: interpAlpha) {
+                cmd: cmd, c: c, n: n, alpha: interpAlpha).tex {
                 baseTex = genTex
                 vtSDRDone = true
             }
@@ -9602,6 +15663,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                     d.usage = [.shaderRead, .shaderWrite]; d.storageMode = .private
                     tex = self.device.makeTexture(descriptor: d)
                 }
+            }
+            // Cross-slot carry, same as baseFor: cur was
+            // prepared as next last pair; swap before the next
+            // encode below overwrites that slot.
+            if sdrConvertedNextPTS == c.pts,
+               sdrConvertedCurPTS != c.pts {
+                swap(&hdrOutTexture, &hdrNextTexture)
+                swap(&sdrConvertedCurPTS, &sdrConvertedNextPTS)
             }
             ensureBGRA(&hdrOutTexture)
             if let hdrOutTexture {
@@ -9624,8 +15693,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                         if interpAlpha >= 0.999 {
                             baseTex = hdrNextTexture
                         } else {
-                            let useFlow = (isFlowMode || isGeneratedMode) && flowTexture != nil
+                            let useFlow = (isFlowMode || isGeneratedMode)
+                                && flowTexture != nil
                                 && flowReadyPair != nil && flowReadyPair! == (c.pts, n.pts) && !pairCut
+                                && seekWarmupAllowsGen(c, n, countBlend: smoothMode == .flow)
                             if let fusedChromaAmt, let chromaTexture,
                                encodeInterp(cmd: cmd, prev: hdrOutTexture, next: hdrNextTexture,
                                             flow: flowTexture ?? hdrNextTexture, alpha: interpAlpha,
@@ -9667,9 +15738,75 @@ final class Renderer: NSObject, MTKViewDelegate {
                 baseTex = hdrOutTexture
             }
         }
-        // chroma reconstruction pre-pass (Anime profile only)
+        // Smooth Off + SDR below output + playing: cached upscale
+        // per PTS for EVERY scaler mode, not just VT-SR. Root
+        // cause of the Temporal GPU spike (2026-12-28 log: Smooth
+        // Off Temporal Blur High, Draw 119.9, GPU busy 9.6-11.5ms,
+        // scaler pass 4.0-4.7ms): the root cache requires Smooth
+        // on and only VT-SR had a Smooth-Off cached branch, so
+        // Temporal (and Spatial with blur on, which defeats the
+        // repeat-frame cache) re-encoded the SAME real frame at
+        // 120Hz -- 5x per 24fps frame, feeding duplicate frames
+        // with advancing Halton jitter into Temporal history.
+        // MetalFX Temporal expects one encode per new frame; the
+        // root path already accumulates at source rate with
+        // Smooth on. Now Smooth Off does the same: chroma +
+        // upscale once per PTS (chromaCached/upscaledCached,
+        // same cache key as the root path so toggling Smooth or
+        // scaler never hits a stale-mode slot), post + blur still
+        // run every draw. Paused keeps the old per-draw path so
+        // Temporal accumulation still refines the frozen frame
+        // before the final-frame cache freezes it; HDR keeps the
+        // old path (cached slots are bgra8, HDR scaler output is
+        // rgba16Float). VT-SR miss (nil) falls through to the
+        // Temporal branch below with the chroma-cached input.
         var scalerInput = baseTex
+        var smoothOffPostInput: MTLTexture? = nil
+        var smoothOffChromaDone = false
         if !rootDone, !fusedDone, !fusedInterpChromaDone,
+           genPostInput == nil, !scalerBypass, smoothMode == .off,
+           staticFrame == nil, !(player?.isPaused ?? true),
+           let c = curFrame, !c.isHDR, c.width <= 2560,
+           baseTex.pixelFormat == .bgra8Unorm,
+           baseTex.width == srcTex.width,
+           baseTex.height == srcTex.height {
+            let key = "\(seekGeneration)|\(srcTex.width)x\(srcTex.height)"
+                + "|\(outW)x\(outH)|\(effectiveScalerMode)"
+                + "|\(postProfile.params.chroma)"
+                + (effectiveScalerMode == .vtsr
+                   ? "|\(vtSRDetailMode.label)|\(bicubicSmoothingLabel)" : "")
+            let cacheKeyChanged = key != upscaledCacheKey
+            if cacheKeyChanged {
+                upscaledCacheKey = key
+                upscaledCurPTS = -1; upscaledNextPTS = -1
+                realDetailCurPTS = -1; realDetailNextPTS = -1
+                realDetailKey = ""
+                chromaCurPTS = -1; chromaNextPTS = -1
+                if effectiveScalerMode == .temporal {
+                    needsTemporalReset = true
+                }
+            }
+            // VT-SR feeds on original NV12: no Anime chroma pre-pass.
+            let amt: Float = effectiveScalerMode == .vtsr
+                ? 0 : postProfile.params.chroma
+            rotateStage("scaler") // convert/chroma/upscale attribution
+            if let curIn = chromaCached(cmd: cmd, frame: c,
+                                        base: baseTex, amt: amt,
+                                        next: false) {
+                scalerInput = curIn
+                smoothOffChromaDone = true
+                smoothOffPostInput = upscaledCached(
+                    cmd: cmd, frame: c, input: curIn,
+                    outW: outW, outH: outH, next: false,
+                    detailReset: cacheKeyChanged)
+                if smoothOffPostInput != nil {
+                    smoothOffCacheActive = true
+                }
+            }
+        }
+        // chroma reconstruction pre-pass (Anime profile only)
+        if !rootDone, !fusedDone, !fusedInterpChromaDone, genPostInput == nil,
+           !smoothOffChromaDone,
            !(effectiveScalerMode == .vtsr && smoothMode == .off),
            postProfile.params.chroma > 0, srcTex.width <= 2560, baseTex.width == srcTex.width, baseTex.height == srcTex.height, baseTex.pixelFormat == .bgra8Unorm, let chromaPipeline, let chromaTexture,
            let enc = cmd.makeComputeCommandEncoder() {
@@ -9678,52 +15815,59 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(baseTex, index: 0)
             enc.setTexture(chromaTexture, index: 1)
             enc.setBytes(&chromaAmt, length: MemoryLayout<Float>.size, index: 0)
-            enc.dispatchThreads(MTLSize(width: srcTex.width, height: srcTex.height, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.dispatchThreadgroups(
+                MTLSize(width: (srcTex.width + 15) / 16,
+                        height: (srcTex.height + 15) / 16, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
+            chromaTileEncodeCount += 1
             scalerInput = chromaTexture
         }
         frameIndex += 1
         if !rootDone, !fusedDone { rotateStage("scaler") }
         var postInput = rootPostInput ?? scalerInput // bypass: post samples native input directly
-        // Smooth Off + VT-SR: cached NE upscale of the real frame.
-        // Miss/rejection leaves nil and the Temporal branch below runs.
-        var vtSRPostInput: MTLTexture? = nil
-        if !rootDone, !fusedDone, !scalerBypass, smoothMode == .off,
-           effectiveScalerMode == .vtsr, staticFrame == nil,
-           let c = curFrame, !c.isHDR {
-            vtSRPostInput = upscaledCached(cmd: cmd, frame: c,
-                                           input: scalerInput,
-                                           outW: outW, outH: outH,
-                                           next: false)
-        }
         if rootDone {
             // warp result already output-sized; post below only
-        } else if let vtSRPostInput {
-            postInput = vtSRPostInput
+        } else if let genPostInput {
+            postInput = genPostInput // cached phase: skip main scaler
+        } else if let smoothOffPostInput {
+            // Smooth Off cached upscale (all scaler modes): post
+            // samples the per-PTS slot 1:1, no per-draw encode.
+            postInput = smoothOffPostInput
         } else if smoothMode == .vt,
                   vtGeneratedDone || vtHDRDone || vtSDRDone,
-                  scalerInput.width < srcTex.width
-                    || scalerInput.height < srcTex.height,
                   scalerInput.width < outW || scalerInput.height < outH,
                   let c = curFrame, let n = nextFrameData {
-            // Downscaled VT phase (<=1920 wide from 4K): Spatial
-            // upscale to output once per phase per pair, then post.
+            // VT phase below output (downscaled <=1920 from 4K, or
+            // native-size generated frame): upscale to output once
+            // per phase per pair (Spatial base only: no upscaled
+            // real pair on this path, so no detail transfer; HDR
+            // keeps exactly this), then post. Never the
+            // main Temporal scaler: generated frames must not enter
+            // its history (native size previously fell through to it).
             // Main scaler is bypassed at native 4K, hence dedicated.
-            let phaseIdx = Self.phaseIndex(interpAlpha)
-            let genKey = "vt:\(flowKey((c.pts, n.pts)))"
-            let upKey = "\(genKey)|vt|\(scalerInput.width)x\(scalerInput.height)|\(outW)x\(outH)"
+            let phaseIdx = Self.slotIndex(interpAlpha)
+            // Real genKey (mode|generation|pair): the old local
+            // "vt:pts-pts" key never matched cachedGenUpscaled's
+            // prefix, so HDR/old-SDR repeat draws re-converted +
+            // re-tone-mapped the gen phase every vsync.
+            let upKey = "\(genKey(c, n))|vt|\(scalerInput.width)x\(scalerInput.height)|\(genTierKey)|\(outW)x\(outH)"
             if upKey != genUpscaledKey {
                 genUpscaledKey = upKey
-                genUpscaledTextures = [nil, nil, nil]
+                genUpscaledTextures = [nil, nil, nil, nil]
+                genSlotBaseTextures = [nil, nil, nil, nil]
+                genSlotDetailTextures = [nil, nil, nil, nil]
             }
             if let cached = genUpscaledTextures[phaseIdx],
                cached.width == outW, cached.height == outH,
                cached.pixelFormat == scalerInput.pixelFormat {
                 postInput = cached
-            } else if let slot = encodeVTSpatial(cmd: cmd, input: scalerInput,
-                                                 outW: outW, outH: outH,
-                                                 existing: nil) {
+            } else if let slot = encodeGenUpscale(
+                cmd: cmd, input: scalerInput,
+                outW: outW, outH: outH, existing: nil,
+                label: effectiveScalerMode == .spatial
+                    ? "Spatial"
+                    : "Spatial (no upscaled pair on this path)") {
                 genUpscaledTextures[phaseIdx] = slot
                 vtUpscaledTexture = slot
                 postInput = slot
@@ -9736,10 +15880,15 @@ final class Renderer: NSObject, MTKViewDelegate {
            effectiveScalerMode == .temporal || effectiveScalerMode == .vtsr,
            let temporalScaler,
            let depthTexture, let motionTexture, let mid = midTexture {
-            // Halton(2,3) jitter cycle, centred on 0
+            // Halton(2,3) jitter cycle, centred on 0. Phase from
+            // scalerEncodeIndex (restarted by the central scaler
+            // reset), not frameIndex: frameIndex kept counting
+            // across seek/switch, so the first post-seek jitter
+            // phase was wherever the counter happened to be.
             let halton: [(Float, Float)] = [(0.5,0.333),(0.25,0.667),(0.75,0.111),(0.125,0.444),
                                             (0.625,0.778),(0.375,0.222),(0.875,0.556),(0.0625,0.889)]
-            let j = halton[frameIndex % halton.count]
+            let j = halton[scalerEncodeIndex % halton.count]
+            scalerEncodeIndex += 1
             temporalScaler.colorTexture = scalerInput
             temporalScaler.depthTexture = depthTexture
             temporalScaler.motionTexture = motionTexture
@@ -9749,11 +15898,33 @@ final class Renderer: NSObject, MTKViewDelegate {
             temporalScaler.reset = needsTemporalReset
             needsTemporalReset = false
             temporalScaler.encode(commandBuffer: cmd)
+            temporalEncodeCount += 1
+            // Scaler warmup hold on the old/HDR path too: history
+            // fed above, Spatial presented while playing until
+            // settled. Paused refinement stays visible and does
+            // not advance the hold.
+            if let c = curFrame, !(player?.isPaused ?? true) {
+                if scalerWarmupHolding(c) {
+                    noteScalerWarmupFeed(c)
+                    _ = applyScalerWarmupHold(cmd: cmd,
+                                              input: scalerInput,
+                                              slot: mid)
+                } else {
+                    noteScalerWarmupFeed(c)
+                }
+                if c.generation == temporalLastEncodedGeneration
+                    || temporalLastEncodedPTS < -1e17 {
+                    temporalLastEncodedPTS = max(
+                        temporalLastEncodedPTS, c.pts)
+                    temporalLastEncodedGeneration = c.generation
+                }
+            }
             postInput = mid
         } else if let scaler, let mid = midTexture {
             scaler.colorTexture = scalerInput
             scaler.outputTexture = mid
             scaler.encode(commandBuffer: cmd)
+            spatialRealEncodeCount += 1
             postInput = mid
         } else {
             finishDraw(); return
@@ -9764,6 +15935,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             // blurAccum as nodes, each with its own command buffer.
             graphActiveThisDraw = true
             frameGraph.execute(graphRemaining, queue: queue,
+                               sharedBuffer: true, device: device,
+                               timedShared: stageTiming,
                                onNodeMs: graphNodeMs)
             graphActiveThisDraw = false
             postEncoded = graphPostEncoded
@@ -9775,12 +15948,25 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         } else {
             if !fusedDone { rotateStage("post") }
-            if !fusedDone {
+            if !fusedDone, let rootGenBase, let rootGenDetail {
+                postEncoded = encodeGenDetailPost(
+                    cmd: cmd, base: rootGenBase, detail: rootGenDetail,
+                    detailNext: rootGenDetailNext,
+                    detailAlpha: rootGenDetailAlpha,
+                    detailStrength: rootGenDetailStrength,
+                    detailClamp: rootGenDetailClamp)
+            } else if !fusedDone {
                 postEncoded = encodePost(
                     cmd: cmd, postInput: postInput)
             }
             if let blurState {
-                if postEncoded {
+                if postEncoded, blurAccumFused {
+                    // Accum already written by post kernel; blur
+                    // stage cost lives in post (no stale EMA).
+                    gpuStatsLock.lock()
+                    gpuStageMsAvg["blur"] = 0
+                    gpuStatsLock.unlock()
+                } else if postEncoded {
                     rotateStage("blur") // accum update only; mix in post
                     encodeAccumUpdate(cmd: cmd, drawable: drawable.texture,
                                       offX: offX, offY: offY,
@@ -9838,7 +16024,432 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !retainedCV.isEmpty {
             cmd.addCompletedHandler { _ in _ = retainedCV; _ = retainedPB }
         }
+        // GPU peak spread (global: every scaler mode, VT/RIFE/
+        // Blend/Flow root + Smooth Off + HDR/old gen path): encode
+        // the NEXT slot's gen build, or at the pair's last slot the
+        // upcoming real frame's upscale, into a separate command
+        // buffer committed AFTER the present buffer on the same
+        // queue. It runs in the idle gap before the next vsync;
+        // queue order guarantees the next present reads finished
+        // slots. The present draw no longer stacks scaler encode +
+        // gen Spatial base + post/blur in one vsync. Spread GPU ms
+        // is added back into the next draw's busy total
+        // (pendingSpreadMs) -- spread, not hidden.
+        var spreadCmd: MTLCommandBuffer? = nil
+        var spreadIsSlot = false
+        var spreadKind = "" // slot|upcoming|partial (never combined)
+        let spreadSnap = workSnapshot()
+        // Spread admission control (global, peak-aware).
+        // Fit admission: predicted present (max of GPU EMA,
+        // decaying present-only peak) + predicted spread (larger
+        // slot/upcoming EMA) fits the nominal interval and
+        // missed vsync <= 0.5%.
+        // Peak-only rescue (2026-12-28): fit admission refused
+        // forever exactly when spread was needed -- the present
+        // peak is caused by the gen slot build stacking on the
+        // present draw, so presentPred never fits, the slot is
+        // never prebuilt, and the peak repeats every pair. When
+        // average GPU fits the interval but the present peak
+        // does not (missed evidence is peak-only), idle capacity
+        // exists on average: admit, missed gate waived (missed
+        // is the symptom being fixed).
+        // Stacking admission: even when the average is over the
+        // interval (heavy Temporal GPU 11.1 avg / 22 peak), the
+        // next slot's build must happen before the next present
+        // either way; doing it right after this present starts
+        // it in the idle gap instead of stacking it on the next
+        // present draw. Total work is unchanged, only moved
+        // earlier. Mandatory-work admission (2026-12-28 peak
+        // >10ms): slot build / upcoming Temporal encode are not
+        // optional work -- refusing spread does not remove them,
+        // it stacks them on a present draw (scaler peak 10.58 /
+        // warp peak 11.47, spread admitted 1 skipped 13709 in the
+        // pre-rescue log). Deadline discipline (2026-12-28 log:
+        // VT-SR Medium25 BlurHigh smoothing OFF still Draw
+        // 105-117 GPU 10.3-10.6 p99 16.69; combined
+        // slot+upcoming spread buffers 13.7-19.0ms, upcoming
+        // alone avg 10.61 peak 14.88 vs 8.34 interval): one
+        // spread buffer in flight does NOT protect the next
+        // present -- it queues behind the spread buffer on the
+        // same queue, so an oversize/early buffer causes the
+        // miss it was meant to prevent, even with smoothing
+        // off. Mandatory therefore means deadline = next
+        // present only: a pending gen slot build, or the
+        // upcoming encode at the pair's last slot (Smooth Off:
+        // next real frame). Early upcoming (2 slots before pair
+        // end) is admitted by fit/rescue/stacking only when its
+        // predicted buffer fits the frame interval; oversize
+        // early upcoming waits for its last slot instead of
+        // queueing ahead of nearer presents. Slot and upcoming
+        // are never combined into one buffer (combining saved
+        // no GPU work, only made one huge indivisible queue
+        // unit): slot has priority, upcoming defers to a later
+        // slot's spread buffer, counted. Present-priority
+        // safeguard for every path:
+        // at most ONE spread buffer in flight, so spread can
+        // never pile up queued ahead of presents (the heavy
+        // VT-SR failure: ~12ms buffers queueing repeatedly);
+        // admission self-throttles to GPU drain rate. All paths
+        // counted, prediction kept for Stats/Log.
+        refreshMissedVsyncStats(
+            now: Date.timeIntervalSinceReferenceDate)
+        gpuStatsLock.lock()
+        let spreadGPU = gpuMsAvg
+        let spreadPresentPeak = gpuPresentMsPeak
+        let spreadSlotAvg = genSlotPrebuildMsAvg
+        let spreadUpcomingAvg = upcomingTemporalMsAvg
+        let spreadInFlight = spreadInFlightCount
+        gpuStatsLock.unlock()
+        let spreadNominal = perfNominalMs > 0 ? perfNominalMs
+            : (refreshInterval > 0 ? refreshInterval * 1000 : 8.34)
+        let presentPred = max(spreadGPU, spreadPresentPeak)
+        let spreadAvg = max(spreadSlotAvg, spreadUpcomingAvg)
+        // No spread history yet: assume a fifth of the interval
+        // rather than zero, so the first spread is not free.
+        let spreadPred = spreadAvg > 0 ? spreadAvg
+            : spreadNominal * 0.2
+        spreadPresentPredMs = presentPred
+        spreadPredMs = spreadPred
+        spreadNominalMs = spreadNominal
+        let spreadFit = presentPred + spreadPred <= spreadNominal
+            && perfMissedFrac <= 0.005
+        let spreadPeakOnly = spreadGPU > 0
+            && spreadGPU <= spreadNominal
+            && spreadPresentPeak > spreadNominal
+        let spreadStacking = spreadPresentPeak > spreadNominal * 1.25
+        // Mandatory pending work (see above): computed from the
+        // actual caches, not rates, so admission under load is
+        // for work that exists and has a deadline.
+        // One exact predicate for "next gen slot can build",
+        // shared by the pending/mandatory decision and both
+        // build sites below. Pending used to check only mode +
+        // slot-not-cached, so mandatory admission (and the
+        // oversize-early-upcoming suppression) fired for slots
+        // that could not build: no gen buffers yet, seek
+        // warmup holding gen to Blend, or the old path's
+        // HDR/width gate closed. Returns the gen buffers.
+        func canBuildSlot(_ c: VideoFrame, _ n: VideoFrame,
+                          nextAlpha: Float,
+                          root: Bool) -> [CVPixelBuffer]? {
+            guard nextAlpha < 0.999 else { return nil }
+            if root {
+                guard isGeneratedMode else { return nil }
+            } else {
+                guard smoothMode == .vt, c.isHDR == n.isHDR,
+                      c.isHDR || postProfile.params.chroma == 0
+                        || srcTex.width > 2560 else { return nil }
+            }
+            guard seekWarmupAllowsGen(c, n, countBlend: false)
+            else { return nil }
+            let idx = Self.slotIndex(nextAlpha)
+            let slotCached = root
+                ? genSlotBaseTextures[idx] != nil
+                    && genUpscaledKey.contains(genKey(c, n))
+                : genUpscaledTextures[idx] != nil
+                    && genUpscaledKey.contains(genKey(c, n))
+            guard !slotCached else { return nil }
+            genLock.lock()
+            let buffers = genCache[genKey(c, n)]
+            genLock.unlock()
+            guard let buffers, buffers.count >= 3 else { return nil }
+            // Old path only builds a slot it then Spatial-
+            // upscales; an output-sized gen buffer needs none.
+            if !root,
+               CVPixelBufferGetWidth(buffers[0]) >= outW,
+               CVPixelBufferGetHeight(buffers[0]) >= outH {
+                return nil
+            }
+            return buffers
+        }
+        var spreadMandatory = false
+        var spreadSlotPending = false
+        var upcomingDeadlineNear = false
+        var upcomingDeadlineLast = false
+        if staticFrame == nil, !(player?.isPaused ?? true),
+           !pairCut {
+            if rootDone, let (c, n) = rootPair {
+                let interval = n.pts - c.pts
+                if interval > 0.001, interval < 0.25 {
+                    let steps = max(1, Int((interval
+                        / refreshInterval).rounded()))
+                    let nextAlpha = rootAlpha
+                        + Float(1.0 / Double(steps))
+                    if nextAlpha
+                        >= 1 - Float(2.0 / Double(steps)) - 0.001,
+                       let upcoming = player?.peekFrames(2)
+                           .first(where: { $0.pts > n.pts + 0.001 }),
+                       upcomingUpscaledPTS != upcoming.pts {
+                        upcomingDeadlineNear = true
+                        if nextAlpha >= 0.999 {
+                            upcomingDeadlineLast = true
+                        }
+                    }
+                    if canBuildSlot(c, n, nextAlpha: nextAlpha,
+                                    root: true) != nil {
+                        spreadMandatory = true
+                        spreadSlotPending = true
+                    }
+                }
+            } else if smoothOffCacheActive, let c = curFrame,
+                      let upcoming = player?.peekFrames(2)
+                          .first(where: { $0.pts > c.pts + 0.001 }),
+                      upcomingUpscaledPTS != upcoming.pts {
+                // Smooth Off: upcoming is the next presented
+                // real frame -- deadline is next present.
+                upcomingDeadlineNear = true
+                upcomingDeadlineLast = true
+            } else if !rootDone, smoothMode == .vt,
+                      let c = curFrame, let n = nextFrameData {
+                let interval = n.pts - c.pts
+                if interval > 0.001, interval < 0.25 {
+                    let steps = max(1, Int((interval
+                        / refreshInterval).rounded()))
+                    let nextAlpha = interpAlpha
+                        + Float(1.0 / Double(steps))
+                    if canBuildSlot(c, n, nextAlpha: nextAlpha,
+                                    root: false) != nil {
+                        spreadMandatory = true
+                        spreadSlotPending = true
+                    }
+                }
+            }
+            if upcomingDeadlineLast { spreadMandatory = true }
+        }
+        // Early upcoming whose predicted buffer alone exceeds
+        // the frame interval must not queue ahead of nearer
+        // presents (see deadline discipline above); it retries
+        // each slot and becomes mandatory at the last slot.
+        let spreadOversizeEarlyUpcoming = upcomingDeadlineNear
+            && !upcomingDeadlineLast && !spreadSlotPending
+            && spreadUpcomingAvg > spreadNominal
+        let spreadWanted = (spreadFit || spreadPeakOnly
+            || spreadStacking || spreadMandatory)
+            && !spreadOversizeEarlyUpcoming
+        let spreadAllowed = spreadWanted && spreadInFlight == 0
+        if staticFrame == nil, !(player?.isPaused ?? true),
+           !pairCut {
+            if spreadAllowed {
+                spreadAdmittedCount += 1
+                if !spreadFit && spreadPeakOnly {
+                    spreadRescueAdmittedCount += 1
+                } else if !spreadFit && spreadStacking {
+                    spreadStackingAdmittedCount += 1
+                } else if !spreadFit && spreadMandatory {
+                    spreadMandatoryAdmittedCount += 1
+                }
+            } else {
+                spreadSkippedCount += 1
+                if spreadOversizeEarlyUpcoming {
+                    spreadUpcomingOversizeSkippedCount += 1
+                }
+                if spreadWanted && spreadInFlight > 0 {
+                    spreadInFlightSkippedCount += 1
+                    if upcomingDeadlineNear {
+                        spreadUpcomingBlockedInFlightCount += 1
+                    }
+                }
+            }
+        }
+        if spreadAllowed, staticFrame == nil, !(player?.isPaused ?? true), !pairCut {
+            if rootDone, let (c, n) = rootPair {
+                let interval = n.pts - c.pts
+                if interval > 0.001, interval < 0.25 {
+                    let steps = max(1, Int((interval
+                        / refreshInterval).rounded()))
+                    let nextAlpha = rootAlpha
+                        + Float(1.0 / Double(steps))
+                    var cmd2: MTLCommandBuffer? = nil
+                    var didSlot = false
+                    if canBuildSlot(c, n, nextAlpha: nextAlpha,
+                                    root: true) != nil {
+                        let idx = Self.slotIndex(nextAlpha)
+                        if let buf = queue.makeCommandBuffer() {
+                            let savedAlpha = rootAlpha
+                            rootAlpha = nextAlpha
+                            rootDone = false
+                            rootPostInput = nil
+                            rootGenBase = nil; rootGenDetail = nil
+                            rootGenDetailNext = nil
+                            _ = encodeRootWarp(cmd: buf,
+                                               usePool: false)
+                            rootAlpha = savedAlpha
+                            // Never discard an encoded buffer:
+                            // encodeRootWarp already mutated caches;
+                            // committing makes cache == executed work.
+                            cmd2 = buf
+                            if rootDone,
+                               rootGenBase != nil
+                                   || genUpscaledTextures[idx] != nil {
+                                didSlot = true
+                                spreadIsSlot = true
+                                genSlotPrebuildCount += 1
+                            }
+                            rootDone = true
+                        }
+                    }
+                    // Upcoming Temporal/Spatial/VT-SR encode:
+                    // attempt from 2 slots before pair end (not
+                    // only the last slot), in its OWN spread
+                    // buffer -- never appended to the slot
+                    // buffer (combined buffers measured
+                    // 13.7-19.0ms queued ahead of the next
+                    // present, causing the miss; combining saved
+                    // no GPU work). Slot build has priority
+                    // (deadline next present); upcoming defers
+                    // to a later slot, counted, retries until
+                    // its last slot where admission is
+                    // mandatory. Blend/Flow (no gen slot) get
+                    // the same early attempts.
+                    if nextAlpha
+                        >= 1 - Float(2.0 / Double(steps)) - 0.001,
+                       let upcoming = player?.peekFrames(2)
+                           .first(where: {
+                               $0.pts > n.pts + 0.001 }),
+                       upcomingUpscaledPTS != upcoming.pts,
+                       upcoming.generation == c.generation,
+                       upcoming.width == c.width,
+                       upcoming.height == c.height,
+                       !upcoming.isHDR {
+                        if cmd2 != nil {
+                            // Slot (or partial slot) buffer owns
+                            // this spread slot; upcoming defers.
+                            spreadUpcomingDeferredCount += 1
+                        } else if let buf = queue.makeCommandBuffer() {
+                            cmd2 = buf
+                            let before = upcomingTemporalCount
+                            _ = precomputeUpcomingUpscale(
+                                cmd: buf, frame: upcoming,
+                                outW: outW, outH: outH, amt: rootAmt)
+                            if upcomingTemporalCount > before,
+                               nextAlpha < 0.999 {
+                                spreadUpcomingEarlyCount += 1
+                            }
+                            spreadKind = "upcoming"
+                        }
+                    }
+                    if let cmd2 {
+                        spreadCmd = cmd2 // commit even partial
+                        if spreadKind.isEmpty {
+                            spreadKind = didSlot ? "slot" : "partial"
+                        }
+                    }
+                }
+            } else if smoothOffCacheActive, let c = curFrame,
+                      let upcoming = player?.peekFrames(2)
+                          .first(where: { $0.pts > c.pts + 0.001 }),
+                      upcoming.generation == c.generation,
+                      upcoming.width == c.width,
+                      upcoming.height == c.height,
+                      !upcoming.isHDR,
+                      let cmd2 = queue.makeCommandBuffer(),
+                      true {
+                let beforeUpcoming = upcomingTemporalCount
+                _ = precomputeUpcomingUpscale(
+                    cmd: cmd2, frame: upcoming,
+                    outW: outW, outH: outH,
+                    amt: effectiveScalerMode == .vtsr
+                        ? 0 : postProfile.params.chroma)
+                spreadKind = upcomingTemporalCount > beforeUpcoming
+                    ? "upcoming" : "partial"
+                spreadCmd = cmd2 // commit even partial: caches mutated
+            } else if !rootDone, smoothMode == .vt,
+                      let c = curFrame, let n = nextFrameData {
+                // HDR / old-path gen slot prebuild (no upscaled
+                // pair on this path): convert/tone-map + blend +
+                // Spatial upscale of the next slot off-present,
+                // cached exactly where the present draw looks.
+                // Gate is canBuildSlot (HDR/width, warmup,
+                // buffers, slot cache) -- same as pending.
+                let interval = n.pts - c.pts
+                if interval > 0.001, interval < 0.25 {
+                    let steps = max(1, Int((interval
+                        / refreshInterval).rounded()))
+                    let nextAlpha = interpAlpha
+                        + Float(1.0 / Double(steps))
+                    if canBuildSlot(c, n, nextAlpha: nextAlpha,
+                                    root: false) != nil {
+                        let idx = Self.slotIndex(nextAlpha)
+                        if let cmd2 = queue.makeCommandBuffer() {
+                            var genTex: MTLTexture? = nil
+                            if c.isHDR {
+                                if generatedHDRTexture(
+                                       cmd: cmd2, c: c, n: n,
+                                       alpha: nextAlpha,
+                                       out: &interpTexture) {
+                                    genTex = interpTexture
+                                }
+                            } else {
+                                genTex = generatedSDRTexture(
+                                    cmd: cmd2, c: c, n: n,
+                                    alpha: nextAlpha).tex
+                            }
+                            if let genTex,
+                               let slot = encodeGenUpscale(
+                                   cmd: cmd2, input: genTex,
+                                   outW: outW, outH: outH,
+                                   existing: nil,
+                                   label: "Spatial (prebuilt slot)") {
+                                genUpscaledKey =
+                                    "\(genKey(c, n))|vt|"
+                                    + "\(genTex.width)x\(genTex.height)"
+                                    + "|\(genTierKey)|\(outW)x\(outH)"
+                                genUpscaledTextures[idx] = slot
+                                spreadIsSlot = true
+                                genSlotPrebuildCount += 1
+                            }
+                            spreadKind = spreadIsSlot
+                                ? "slot" : "partial"
+                            spreadCmd = cmd2 // commit even partial
+                        }
+                    }
+                }
+            }
+        }
         finishDraw()
+        if let spreadCmd {
+            let isSlot = spreadIsSlot
+            let kind = spreadKind.isEmpty
+                ? (isSlot ? "slot" : "partial") : spreadKind
+            let spreadWork = workLabel(since: spreadSnap,
+                                       stage: "spread")
+            gpuStatsLock.lock()
+            spreadInFlightCount += 1
+            gpuStatsLock.unlock()
+            spreadCmd.addCompletedHandler { [weak self] b in
+                let ms = (b.gpuEndTime - b.gpuStartTime) * 1000
+                guard let self else { return }
+                self.gpuStatsLock.lock()
+                self.spreadInFlightCount =
+                    max(0, self.spreadInFlightCount - 1)
+                guard ms >= 0, ms < 1000 else {
+                    self.gpuStatsLock.unlock(); return
+                }
+                self.pendingSpreadMs += ms
+                // Peak pass breakdown: spread buffer kind + the
+                // work it encoded, separate from present peaks.
+                // Slot and upcoming never share a buffer, so
+                // each avg is that work unit alone.
+                self.notePeakPass("spread-\(kind)", ms,
+                                  "spread \(kind): \(spreadWork)")
+                if kind == "slot" {
+                    self.genSlotPrebuildMsAvg =
+                        self.genSlotPrebuildMsAvg == 0 ? ms
+                        : self.genSlotPrebuildMsAvg
+                            + (ms - self.genSlotPrebuildMsAvg) * 0.05
+                    self.genSlotPrebuildMsPeak = max(
+                        ms, self.genSlotPrebuildMsPeak * 0.98)
+                } else if kind == "upcoming" {
+                    self.upcomingTemporalMsAvg =
+                        self.upcomingTemporalMsAvg == 0 ? ms
+                        : self.upcomingTemporalMsAvg
+                            + (ms - self.upcomingTemporalMsAvg) * 0.05
+                    self.upcomingTemporalMsPeak = max(
+                        ms, self.upcomingTemporalMsPeak * 0.98)
+                }
+                self.gpuStatsLock.unlock()
+            }
+            spreadCmd.commit()
+        }
     }
     func writeScreenshot(texture: MTLTexture) {
         let w = texture.width, h = texture.height
@@ -9858,7 +16469,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                     for i in 0..<(w * h) {
                         for ch in 0..<3 {
                             let lin = max(0, Float(sp[i * 4 + ch]))
-                            let gamma = pow(min(lin, 1), 1.0 / 2.2)
+                            // Soft highlight rolloff: EDR values
+                            // above SDR white compress into the
+                            // top of the PNG range instead of
+                            // hard-clipping at 1.0 (knee 0.8,
+                            // asymptote 1.0).
+                            let rolled = lin <= 0.8 ? lin
+                                : 0.8 + 0.2 * (1 - exp(-(lin - 0.8) / 0.2))
+                            let gamma = pow(min(rolled, 1), 1.0 / 2.2)
                             dp[i * 4 + ch] = UInt8(min(255, gamma * 255))
                         }
                         dp[i * 4 + 3] = 255
@@ -10022,7 +16640,7 @@ final class UIController: NSObject {
     let audioButton = NSButton(title: "Audio", target: nil, action: nil)
     let subtitleButton = NSButton(title: "Subs", target: nil, action: nil)
     let speedButton = NSButton(title: "1×", target: nil, action: nil)
-    // Quality group collapse: scaler..governor hidden by default.
+    // Quality group collapse: scaler..graph hidden by default.
     // Toggle anchored at the group's right end (just before Stats)
     // so it never moves; the group expands to its left.
     let qualityButton = NSButton(title: "Quality ◂", target: nil, action: nil)
@@ -10034,9 +16652,9 @@ final class UIController: NSObject {
     let blurButton = NSButton(title: "Blur", target: nil, action: nil)
     let templateButton = NSButton(title: "Tpl:Auto", target: nil, action: nil)
     let graphButton = NSButton(title: "Graph", target: nil, action: nil)
-    let governorButton = NSButton(title: "Gov", target: nil, action: nil)
     let thumbView = NSImageView(frame: .zero)
     let statsButton = NSButton(title: "Stats", target: nil, action: nil)
+    let logButton = NSButton(title: "Log", target: nil, action: nil)
     let chaptersButton = NSButton(title: "Chap", target: nil, action: nil)
     let historyButton = NSButton(title: "Hist", target: nil, action: nil)
     let prevChapterButton = NSButton(title: "", target: nil, action: nil)
@@ -10116,7 +16734,7 @@ final class UIController: NSObject {
         nextChapterButton.target = self; nextChapterButton.action = #selector(nextChapter)
         nextButton.target = self; nextButton.action = #selector(nextEpisode)
         screenshotButton.target = self; screenshotButton.action = #selector(screenshot)
-        textButton(openButton); textButton(outputButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(qualityButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(governorButton); textButton(statsButton); textButton(chaptersButton); textButton(historyButton)
+        textButton(openButton); textButton(outputButton); textButton(audioButton); textButton(subtitleButton); textButton(speedButton); textButton(qualityButton); textButton(scalerButton); textButton(smoothButton); textButton(postButton); textButton(hdrButton); textButton(blurButton); textButton(templateButton); textButton(graphButton); textButton(statsButton); textButton(logButton); textButton(chaptersButton); textButton(historyButton)
         playButton.target = self; playButton.action = #selector(togglePlay)
         outputButton.target = self; outputButton.action = #selector(showOutputMenu(_:))
         outputButton.toolTip = "Audio output device (this player only)"
@@ -10126,9 +16744,13 @@ final class UIController: NSObject {
         fullscreenButton.target = self; fullscreenButton.action = #selector(toggleFullscreen)
         qualityButton.target = self; qualityButton.action = #selector(toggleQuality)
         qualityButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        qualityButton.toolTip = "Quality buttons (scaler, smooth, post, HDR, blur, template, graph, governor): click to show/hide"
-        scalerButton.target = self; scalerButton.action = #selector(toggleScaler)
-        scalerButton.toolTip = "Scaler: Temporal / Spatial / VT-SR"
+        qualityButton.toolTip = "Quality buttons (scaler, smooth, post, HDR, blur, template, graph): click to show/hide"
+        scalerButton.target = self; scalerButton.action = #selector(showScalerMenu(_:))
+        scalerButton.toolTip = "Scaler menu: click for Temporal / Spatial / VT-SR sharpness (Soft 15% less sharp, default) / bicubic smoothing (softens VT-SR sharpness, real+gen same). Right-click cycles VT-SR sharpness"
+        let scalerRightClick = NSClickGestureRecognizer(
+            target: self, action: #selector(cycleVTSRDetailMode))
+        scalerRightClick.buttonMask = 0x2 // right button
+        scalerButton.addGestureRecognizer(scalerRightClick)
         smoothButton.target = self; smoothButton.action = #selector(toggleSmooth)
         smoothButton.toolTip = "Smooth: click cycles Off / Blend / Flow / VT / RIFE, right-click = Off"
         smoothButton.onRightClick = { [weak self] in
@@ -10152,9 +16774,14 @@ final class UIController: NSObject {
         templateButton.toolTip = "Settings template: Auto (by content) / Anime / 4K HDR / Custom. Manual toggles switch to Custom; per-file settings win"
         graphButton.target = self; graphButton.action = #selector(toggleGraph)
         graphButton.toolTip = "Frame graph: SDR root chain (scaler/warp/post/blur) as topo-sorted nodes with per-node timing; HDR/bypass/static keep the old path"
-        governorButton.target = self; governorButton.action = #selector(toggleGovernor)
-        governorButton.toolTip = "Quality governor: GPU budget 7.5ms at 120Hz; sustained over-budget degrades blur -> post sharpen/deband -> Temporal-to-Spatial, restores on headroom"
         statsButton.target = self; statsButton.action = #selector(toggleStats)
+        statsButton.toolTip = "Show/hide playback stats. Right-click: VT cycle Match+Stab50+Pool1 serial (default, ordered, no flicker) / Raw10+Stab50+Pool1 / Match+Stab0+Pool1 / Match+Stab75+Pool1 / Match+Stab50+Pool2 concurrent (A/B, may flicker)"
+        let statsRightClick = NSClickGestureRecognizer(
+            target: self, action: #selector(cycleVTStabTest))
+        statsRightClick.buttonMask = 0x2 // right button
+        statsButton.addGestureRecognizer(statsRightClick)
+        logButton.target = self; logButton.action = #selector(writeLog)
+        logButton.toolTip = "Save a stats snapshot to ~/Desktop/ryumetal-log.txt (appends each click; share that file instead of a photo)"
         chaptersButton.target = self; chaptersButton.action = #selector(showChaptersMenu(_:))
         chaptersButton.toolTip = "Chapters"
         historyButton.target = self; historyButton.action = #selector(showHistoryMenu(_:))
@@ -10232,7 +16859,7 @@ final class UIController: NSObject {
         timeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timeLabel.lineBreakMode = .byTruncatingTail
         let row = NSStackView(views: [playButton, prevChapterButton, nextChapterButton, nextButton, openButton, timeLabel, spacer, volumeIcon, volumeSlider, outputButton,
-                                      audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, graphButton, governorButton, qualityButton, statsButton, screenshotButton, fullscreenButton])
+                                      audioButton, subtitleButton, chaptersButton, historyButton, speedButton, scalerButton, smoothButton, postButton, hdrButton, blurButton, templateButton, graphButton, qualityButton, statsButton, logButton, screenshotButton, fullscreenButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
@@ -10433,12 +17060,11 @@ final class UIController: NSObject {
             setTitle(blurButton, renderer.motionBlur.buttonTitle)
             setTitle(templateButton, renderer.templateButtonTitle)
             setTitle(graphButton, renderer.graphButtonTitle)
-            setTitle(governorButton, renderer.governorButtonTitle)
             setTitle(statsButton, renderer.statsEnabled ? "Stats✓" : "Stats")
         }
         setHidden(statsPanel, !renderer.statsEnabled)
         if renderer.statsEnabled, tickCount % 4 == 0 { // 1Hz, was 2Hz
-            setLabel(statsLabel, renderer.statsText())
+            setLabel(statsLabel, renderer.humanStatsText())
         }
         guard let p = renderer.player else {
             // static image: no clock/transport, bar still offers Post/Scaler/etc.
@@ -10606,7 +17232,7 @@ final class UIController: NSObject {
     // harmless and keep labels current for when expanded.
     func applyQualityVisibility() {
         let group = [scalerButton, smoothButton, postButton, hdrButton,
-                     blurButton, templateButton, graphButton, governorButton]
+                     blurButton, templateButton, graphButton]
         for b in group { b.isHidden = !qualityExpanded }
         qualityButton.title = qualityExpanded ? "Quality ▾" : "Quality ◂"
     }
@@ -10615,8 +17241,83 @@ final class UIController: NSObject {
         applyQualityVisibility()
         showBar()
     }
-    @objc func toggleScaler() {
-        showOSD(renderer.toggleScaler())
+    // Scaler menu (mouse-only, plain words, checkmarked):
+    // Temporal / Spatial, VT-SR sharpness steps (picking one
+    // selects VT-SR), bicubic smoothing off/on. Temporal/
+    // Spatial keep the sharpness + bicubic preferences.
+    @objc func showScalerMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        func header(_ title: String) {
+            let item = NSMenuItem(title: title, action: nil,
+                                  keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        let bypass = renderer.forceScalerBypass
+        for (mode, title) in [(Renderer.ScalerMode.temporal, "Temporal"),
+                              (Renderer.ScalerMode.spatial, "Spatial")] {
+            let item = NSMenuItem(title: title,
+                                  action: #selector(pickScaler(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.persistenceName as NSString
+            item.state = (!bypass && renderer.scalerMode == mode)
+                ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        header("VT-SR sharpness (picking one selects VT-SR):")
+        for mode in Renderer.VTSRDetailMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle,
+                                  action: #selector(pickVTSRDetail(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.label as NSString
+            item.state = (!bypass && renderer.scalerMode == .vtsr
+                          && renderer.vtSRDetailMode == mode)
+                ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        header("Bicubic smoothing (soften VT-SR sharpness):")
+        for (on, title) in [(false, "Off"),
+                            (true, "On (smooth VT-SR sharpness, real+gen same)")] {
+            let item = NSMenuItem(title: title,
+                                  action: #selector(pickBicubicSmoothing(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: on)
+            item.state = renderer.bicubicSmoothingEnabled == on
+                ? .on : .off
+            menu.addItem(item)
+        }
+        popUp(menu, from: sender)
+    }
+    @objc func pickScaler(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String else { return }
+        showOSD(renderer.setScalerMode(
+            Renderer.scalerMode(from: raw)))
+        showBar(); tick()
+    }
+    @objc func pickVTSRDetail(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String,
+              let mode = Renderer.VTSRDetailMode.allCases
+                .first(where: { $0.label == raw }) else { return }
+        showOSD(renderer.setVTSRDetailMode(mode))
+        showBar(); tick()
+    }
+    @objc func pickBicubicSmoothing(_ item: NSMenuItem) {
+        guard let n = item.representedObject as? NSNumber else { return }
+        showOSD(renderer.setBicubicSmoothing(n.boolValue))
+        showBar(); tick()
+    }
+    @objc func cycleVTSRDetailMode() {
+        showOSD(renderer.cycleVTSRDetailMode())
+        showBar()
+        tick()
+    }
+    @objc func cycleVTStabTest() {
+        showOSD(renderer.cycleVTStabTest())
         showBar()
         tick()
     }
@@ -10646,16 +17347,21 @@ final class UIController: NSObject {
     @objc func toggleGraph() {
         showOSD(renderer.toggleGraph()); showBar(); tick()
     }
-    @objc func toggleGovernor() {
-        showOSD(renderer.toggleGovernor()); showBar(); tick()
-    }
     @objc func toggleStats() {
         renderer.statsEnabled.toggle()
         renderer.saveState()
-        if renderer.statsEnabled { statsLabel.stringValue = renderer.statsText() }
+        if renderer.statsEnabled { statsLabel.stringValue = renderer.humanStatsText() }
         showOSD(renderer.statsEnabled ? "Stats: On" : "Stats: Off")
         showBar()
         tick()
+    }
+    @objc func writeLog() {
+        if let path = renderer.appendLogSnapshot() {
+            showOSD("Log saved: \(path)")
+        } else {
+            showOSD("Log failed: could not write ~/Desktop/ryumetal-log.txt")
+        }
+        showBar()
     }
     @objc func toggleFullscreen() {
         window?.toggleFullScreen(nil)
@@ -10751,11 +17457,15 @@ final class UIController: NSObject {
     /// before any file is open; next Player applies it on start).
     func persistOutputChoice(uid: String?) {
         renderer.audioOutputDeviceUID = uid
-        var dict = StateStore.load()
-        var g = dict["__global__"] ?? FileState()
-        g.audioOutputDeviceUID = uid
-        dict["__global__"] = g
-        StateStore.save(dict)
+        // Serialised with saveState's load/merge/write on saveQueue:
+        // a direct load/save here could lose a concurrent save.
+        renderer.saveQueue.sync {
+            var dict = StateStore.load()
+            var g = dict["__global__"] ?? FileState()
+            g.audioOutputDeviceUID = uid
+            dict["__global__"] = g
+            StateStore.save(dict)
+        }
     }
     @objc func pickSystemDefaultOutput(_ item: NSMenuItem) {
         let previous = renderer.audioOutputDeviceUID
@@ -11215,11 +17925,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ui?.showOpenPanel()
     }
 
+    @objc func saveStatsLogMenu(_ sender: Any?) {
+        ui?.writeLog()
+    }
+
     @objc func togglePlayPauseMenu(_ sender: Any?) {
         // No keyboard shortcut on this item: Space already toggles
         // via the view key handler, a menu equivalent would
-        // double-toggle.
-        renderer?.player?.togglePause()
+        // double-toggle. Same path as the bar button: toggle +
+        // saveState + OSD + showBar + tick (ui.togglePlay).
+        ui?.togglePlay()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(
@@ -11382,6 +18097,9 @@ func installMainMenu(app: NSApplication, delegate: AppDelegate) {
              target: delegate),
         item("Full Screen", #selector(NSWindow.toggleFullScreen(_:)),
              "f", mods: [.command, .control]),
+        item("Save Stats Log",
+             #selector(AppDelegate.saveStatsLogMenu(_:)), "l",
+             target: delegate),
     ])
 
     let windowMenu = submenu("Window", [

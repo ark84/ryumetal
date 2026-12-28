@@ -1,71 +1,110 @@
 # AGENTS.md — working on RyuMetal with an AI
 
-RyuMetal is a personal macOS media player for Apple Silicon Macs
-driving high-refresh HDR displays. Development is AI-assisted and
-directed by eye test and trade-off rather than code review.
-This file is for any AI (or human) picking the project up.
+Personal macOS media player, Apple Silicon, high-refresh HDR
+displays. AI-assisted, directed by eye test and trade-off.
+Current invariants only — history lives in git log.
 
-## Shape of the code
+## Shape
 
-- Single file by design: `Sources/RyuMetal/main.swift` (~11k lines).
-  Do not split it into modules without maintainer approval.
+- Single file by design: `Sources/RyuMetal/main.swift`
+  (~18k lines). Do not split without maintainer approval.
   Search is the map.
-- Swift + FFmpeg (Homebrew) + Metal/VideoToolbox. Build:
-  `./make-app.sh` produces `~/Desktop/RyuMetal.app`.
-  `swift build -c release` alone is the compile check (~15s warm,
-  ~200s cold — a slow first build after restart is normal).
-- Top-level `let`s in main.swift are NOT in scope inside types
-  declared there. AppDelegate holds weak refs set at creation;
-  follow that pattern instead of referencing globals.
+- Swift + Homebrew FFmpeg + Metal/VideoToolbox.
+  `./make-app.sh` → `~/Desktop/RyuMetal.app`;
+  `swift build -c release` is the compile check
+  (~15 s warm, ~200 s cold after restart is normal).
+- Top-level `let`s are NOT in scope inside types.
+  AppDelegate holds weak refs set at creation; follow that.
 
-## Rules that came from real failures
+## Rules from real failures
 
-- **The eye beats the stats.** "0 dropped frames" once hid visible
-  stutter. Never claim motion/picture quality from counters alone;
-  watching real content is the verdict.
-- **Root fix over workaround.** If a workaround is shipped, label
-  it as one in code and README. Silent workarounds are rejected.
-- **Plain-words UI.** Every label/readout must explain itself at
-  the moment of use (verdict + action), not rely on the user
-  remembering what raw format names mean. Stats lines are
-  sectioned, short lines grouped, long lines split, never clipped.
-- **Standard Mac behavior.** Red button hides window + pauses,
-  app stays in Dock, Dock click restores + resumes, Cmd-Q quits.
-  Fullscreen red hides in one step. Standard menu bar exists.
-  Do not reintroduce quit-on-close or window-revival hacks;
-  the window never actually closes (orderOut), because reviving
-  a closed MTKView froze the picture twice.
-- **Mouse-first controls.** Every action needs a clickable
-  control; keyboard shortcuts are extras, never the only path.
-- **Quality buttons collapse.** The Quality toggle is anchored
-  before Stats and expands left; group hidden by default.
+- **Eye beats stats.** Never claim picture/motion quality from
+  counters alone; watching real content is the verdict.
+- **Cause first, root fix, global application.** Fix every
+  mode/path sharing the cause, not the single logged case.
+  Report scope: covered / same mechanism / deliberately exempt.
+  Workarounds are labelled as workarounds, never silent.
+- **No auto quality degrade.** No governor, no adaptive scaler.
+  Settings are always the user's; heavy scenes drop fps and
+  Stats says so plainly. Fix cost, don't mask it.
+- **Plain-words UI.** Labels explain themselves at moment of
+  use (verdict + action). Stats panel = human verdicts only;
+  full counters go to the Log file under AI DETAIL.
+- **Standard Mac behavior.** Red button hides + pauses, Dock
+  restores + resumes, Cmd-Q quits, fullscreen red hides in one
+  step, standard menu bar. Window never actually closes
+  (orderOut) — reviving a closed MTKView froze twice.
+- **Mouse-first.** Every action clickable; shortcuts are extras.
+  Quality toggle anchored before Stats, expands left, hidden
+  by default. Scaler button click opens its menu.
 
-## Playback facts not to re-derive
+## Playback invariants
 
-- No true TV-led Dolby Vision from macOS (no public API to
-  tunnel RPU metadata bit-perfect through WindowServer).
-  RyuMetal does player-led style processing: parses RPU
-  (L8 trims preferred, L2 fallback), tone-maps in float,
-  outputs EDR. Do not promise "true DV" to the TV.
-- VT frame interpolation only offers 8-bit 420v on macOS 26;
-  the 10→8 conversion is dithered on purpose. Generated frames
-  are upscaled; detail-residual and static-tile skipping were
-  built, measured, and removed (invisible / 0% skipped) —
-  do not retry without new evidence.
-- Motion blur accumulation is half-res; quarter-res was visibly
-  worse on anime. Half-res is the floor.
-- Governor degrades only on real missed vsync (nominal interval
-  from p10 of presented intervals), never on GPU ms alone.
-- Stats must include hit-rate/applied counters for any feature
-  that can silently not run; averages hid a dead VT path once.
+- No true TV-led Dolby Vision from macOS. Player-led style:
+  RPU L8 trims preferred, L2 fallback, float tone map, EDR out.
+  Profile 5 colour labelled unsupported/approximate.
+- VT interpolation is 8-bit 420v only; 10→8 input dithered
+  with a **static seed** (animated seed = NE shimmer).
+  VT phases quarters .25/.5/.75 only — eighth phases killed
+  latency. Exact slot alpha blended from [real0,.25,.5,.75,
+  real1]; RIFE exact phases.
+- **VT Pool1 serial is default**: one session, FIFO, pairs in
+  PTS order. Pool2 concurrent fed stateful sessions out of
+  order and flickered at perfect pacing; Pool2 is A/B test
+  only (right-click Stats), never default.
+- **Ordered stateful sessions**: VT, VT-SR, RIFE, Temporal
+  history and all detail/stab EMAs are fed strictly
+  PTS-ordered + contiguous, or reset first. Never across a
+  gap, scene cut, or backwards jump. Cuts registered once per
+  pair in the lookahead chain; all consumers read the registry.
+- **Transitions reset centrally** (seek/open/track/scaler/
+  Smooth/template): fresh VT/VT-SR sessions, EMAs reseeded,
+  caches dropped, gen held to Blend/real and scaler output
+  held to Spatial for first 24 frames while history warms.
+  ~1 s seek settling flicker is accepted; do not present
+  settling output earlier.
+- Generated slots: output-sized Spatial base cached per
+  slot/pair, post samples 1:1 like real frames, detail
+  transferred from the upscaled real pair on top (Temporal
+  40% / Spatial 20% / VT-SR Soft 15% default, 25/50 steps).
+  Real and gen sharpness/detail strength always equal.
+  bgra8 detail neutral is exactly 128/255, never 0.5.
+- Bicubic smoothing (default off): same Catmull-Rom soften on
+  real and gen, fused 2-pass, zero cost when off. No gen-only
+  base or soften — real/gen profile mismatch flickers.
+- Motion blur accumulation half-res is the floor;
+  quarter-res was visibly worse on anime.
+- Removed, do not retry without new evidence: HDR detail
+  residual, static-tile skipping, mip-band detail extract,
+  eighth-phase VT, quarter-res blur, governor/adaptive.
+- Alpha monotonic within a pair, no exemption at 1.0.
+
+## Cache / GPU invariants
+
+- Never discard an encoded command buffer after cache
+  mutation; commit it in queue order or roll back.
+- Upcoming/slot caches validated by generation + settings
+  identity on adoption. Final-frame cache key includes every
+  A/B toggle. Template settings are not per-file settings.
+- Spread (off-present precompute): at most one buffer in
+  flight, slot and upcoming never combined, mandatory =
+  next-present deadline only, oversize early work waits.
+  Spread ms counted back into GPU busy — never hide work.
+- Encoder counter sampling needs dispatch-boundary support;
+  Apple silicon is stage-boundary only. Never gate
+  `sampleCounters` on `atStageBoundary` (Metal abort).
+  On M4 the shared-buffer total is the honest number.
+- Any feature that can silently not run needs hit/applied
+  counters in Log. Averages hide dead paths.
+- EOF waits for seek/track/stop, never spins; clock capped
+  at EOF.
 
 ## Process
 
-- One change per build/test cycle; state success/failure before
-  the test. Two failed hypotheses → stop and rethink, no third
-  variant of the same mechanism.
-- Compile-check before asking for a manual test; if uncompiled,
-  say so plainly.
-- Update README in the same change as behavior. Honest limits
-  stay in README (no Atmos passthrough, MMR reshaping identity,
-  etc.).
+- One change per build/test cycle; state success/failure
+  before the test. Two failed hypotheses → stop, rethink.
+- Compile-check or say plainly it is uncompiled.
+- README updated in the same change as behavior; honest
+  limits stay. No dated debug diary in README/AGENTS.
+- Hobby scale verification: smoke the touched paths, Log
+  counters check the rest. Not every case every time.
