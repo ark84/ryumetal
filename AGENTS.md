@@ -58,13 +58,34 @@ Current invariants only — history lives in git log.
 - Canvas-first rate classes (`vtRateClass`): high<25 ms pair
   interval (50/60 fps) and tight-quarters<37 ms (quarters in a
   30 fps-class 33.3 ms interval, ~20% under proven 24 fps)
-  prefer 1280×720 canvas/content NV12 before native (smaller
-  NE input; native ≤720p already small), exact phases kept,
-  full chain fallback. 24/25 fps stay std native-first (25 fps
+  prefer a canvas/content NV12 before native (smaller NE
+  input; native ≤720p already small): 1280×720 always,
+  exact phases kept, full chain fallback. A 1536×864
+  tight-quarters canvas for >2560-wide sources was tried
+  and reverted (2026-12-29 iPhone 3840×2160 29.645 fps
+  SDR): 720p hit 100% + flicker, detail 60% applied
+  fallback 0 + flicker, 1536×864 won but hit fell to 73%
+  (process 26.7 ms / 33.3 ms interval, stale 52,
+  gap-reset 38) with flicker unchanged — canvas resolution
+  exonerated as flicker root, 1536 regressed hit. Do not
+  retry a bigger canvas for this flicker without new
+  evidence. Winner-cache identity includes canvas boxes. 24/25 fps stay std native-first (25 fps
   40.0 ms ≈ 24 fps evidence; no degrade without data). Log AI
   DETAIL "Gen phase" line: current source fps, display Hz,
   steps, presented alphas, requested phases, rate class,
   pair counts by plan/steps, canvas wins by rate class.
+- **Gen slot cache identity**: key change clears ALL
+  sibling slots via `adoptGenUpscaledKey`, every build site
+  (root/old present/spread). Spread once set new-pair key +
+  one slot, stale .5/.75 bases presented every pair.
+  `cachedGenUpscaled` parses dims after `|vt|` (genKey
+  contains `|p3`); canBuildSlot checks key prefix.
+- **Downscale = area-average, never one bilinear tap.**
+  GPU VT input, stab endpoints and post native>output
+  sample the source footprint (taps=ceil(scale), cap 4);
+  CPU VT input vImage-scales. One tap at 3x aliased into
+  NE / mismatched real-vs-gen (iPhone 4K30 flicker
+  candidate, eye gate pending). Log counters in Gen phase.
 - **VT Pool1 serial is default**: one session, FIFO, pairs in
   PTS order. Pool2 concurrent fed stateful sessions out of
   order and flickered at perfect pacing; Pool2 is A/B test
@@ -82,10 +103,38 @@ Current invariants only — history lives in git log.
   settling output earlier.
 - Generated slots: output-sized Spatial base cached per
   slot/pair, post samples 1:1 like real frames, detail
-  transferred from the upscaled real pair on top (Temporal
-  40% / Spatial 20% / VT-SR Soft 15% default, 25/50 steps).
-  Real and gen sharpness/detail strength always equal.
-  bgra8 detail neutral is exactly 128/255, never 0.5.
+  transferred from the real pair on top in post. Root path:
+  upscaled pair, Temporal 40% / Spatial 20% / VT-SR Soft
+  15% default (25/50 steps). Old/bypass SDR path (native
+  bypass, >2560, root-unavailable, cached/prebuilt slot):
+  presented-size pair at present time, strength
+  min(60%, 90% x missing linear resolution gen-vs-real),
+  native gen = 0/no transfer; slot/repeat/final-frame cache
+  keys carry the strength segment, root slots never hit the
+  old cache. HDR gen detail exempt (residual removed:
+  invisible/expensive), labelled + counted in Log like
+  applied/fallback. Real and gen sharpness/detail strength
+  always equal. bgra8 detail neutral is exactly 128/255,
+  never 0.5.
+- VT gen stabilise (Stab50 default, diff-gated Blend-base
+  pull + EMA, motion trusts VT) runs on EVERY SDR VT gen
+  path, root and old/bypass alike — never root-only (the
+  old path had applied 0 / no VT-match on the 4K30 flicker
+  case while root had Stab50). Old/bypass endpoints: real
+  cur/next bilinear-downscaled to gen dims, cached per PTS
+  with next->cur carry, planar conversion shared with the
+  detail pair (same hdrOut/hdrNext slots + PTS bookkeeping,
+  no double convert); endpoints also serve as the
+  exact-alpha blend's real ends. Fused blend+stab where a
+  blend exists, fallback stabilise pass for exact
+  quarters/single .5. History advances once per slot build:
+  cached slots skip, repeat rebuilds hit the pair+alpha
+  identity gate (repeat-skip counted), never a second EMA
+  advance or a reset. Stab0 = pure VT baseline, no
+  endpoints built. HDR exempt, labelled. Slot/upscale/
+  old-scaler/final-frame cache keys carry the stab label.
+  Log: applied/EMA/reset/fallback + old/bypass applied/
+  fallback + repeat-skip + endpoint encode/hit.
 - Bicubic smoothing (default off): same Catmull-Rom soften on
   real and gen, fused 2-pass, zero cost when off. No gen-only
   base or soften — real/gen profile mismatch flickers.

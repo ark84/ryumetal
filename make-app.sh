@@ -36,5 +36,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </array></dict></array>
 </dict></plist>
 PLIST
+# Strip quarantine/Finder xattrs (synced sources can carry
+# them into bundle contents): codesign rejects detritus.
+xattr -cr "$APP"
 codesign --force --sign - "$APP"
 echo "Built $APP"

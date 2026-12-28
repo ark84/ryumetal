@@ -32,11 +32,32 @@ mapping present at up to 120 fps.
   endpoints (24/25 fps at ~120 Hz: .2/.4/.6/.8; 30 fps: the
   quarters exactly). Canvas-first rate classes — pair interval
   under 25 ms (50/60 fps) and quarter-phase pairs under 37 ms
-  (30 fps class) — try a 1280×720 canvas/content NV12 VT input
-  before native size, so the Neural Engine input fits the pair
-  interval; exact phases are kept, the trade is input size
-  (labelled in the Log, full attempt chain remains as
-  fallback). 24/25 fps stay native-first.
+  (30 fps class) — try a canvas/content NV12 VT input before
+  native size, so the Neural Engine input fits the pair
+  interval: 1280×720 (a 1536×864 canvas for 4K 30 fps was
+  tried: hit fell from 100% to 73% and the flicker was
+  unchanged, so canvas size was not the cause and 720p
+  stays). Exact phases
+  are kept, the trade is input size (labelled in the Log,
+  full attempt chain remains as fallback). Downscaled VT
+  inputs are area-averaged over the source footprint, not
+  single-tap bilinear (which aliases at 3x). 24/25 fps stay native-first. Generated slots
+  are a Spatial upscale to output size plus detail
+  transferred from the real pair in the post pass, on every
+  SDR path — including native-4K bypass, where the real
+  frames are native and a downscaled-canvas generated slot
+  would otherwise alternate soft against them (strength
+  scales with how much resolution the VT canvas dropped,
+  up to 60% for a 720p canvas against 4K real frames; a
+  native-size generated frame needs none). Generated VT
+  frames are also stabilised toward the exact-alpha Blend
+  of the real pair plus a diff-gated temporal EMA
+  (Stab 50% default; motion trusts VT) on every SDR path,
+  root and native-4K bypass alike — on the bypass path the
+  real pair is downscaled to the generated frame's size
+  for this, cached per frame. HDR generated slots are
+  exempt from detail transfer and stabilisation (labelled
+  in the Log with applied/fallback/exempt counters).
 - **Post** — Anime / Film / Off profiles: sharpen, deband, chroma
   reconstruction, grain (Film). Motion blur mixes the previous
   frame at half resolution. With Smooth Off, repeated draws of
