@@ -2812,6 +2812,17 @@ final class Renderer: NSObject, MTKViewDelegate {
     var cachedFrameKey: String?
     var cacheCandidateKey: String?
     var cacheCandidateCount = 0
+    var finalFrameCacheHitCount = 0 // repeat draws served by blit
+    var finalFrameCachePopulateCount = 0
+    var barClearPipeline: MTLComputePipelineState? // letterbox bars only
+    var barClearCount = 0
+    // HDR VT endpoint conversions cached by identity: each VT
+    // phase is an endpoint of two adjacent exact-alpha slots and
+    // real next becomes next pair's real cur, so converting per
+    // slot tone-mapped the same downscaled frame twice per pair.
+    var hdrEndpointCache: [(key: String, tex: MTLTexture)] = []
+    var hdrEndpointCacheHitCount = 0
+    var hdrEndpointCacheMissCount = 0
     var temporalFailed = false
     var needsTemporalReset = true
     var frameIndex = 0
@@ -4917,7 +4928,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 + vtSRDetail0Count + vtSRRawModeCount > 0 {
                 quality.append(cont("VT-SR real detail: stabilised \(vtSRRealDetailCount) (EMA \(vtSRRealDetailEMACount)), Detail0 \(vtSRDetail0Count), Raw-mode \(vtSRRawModeCount), raw fallback \(vtSRRealDetailFallbackCount)"))
             }
-            quality.append(cont("Cache: upscale encode \(upscaledEncodeCount) hit \(upscaledCacheHitCount), chroma encode \(chromaEncodeCount) hit \(chromaCacheHitCount), gen slot build \(genSlotBuildCount) hit \(genSlotCacheHitCount)"))
+            quality.append(cont("Cache: upscale encode \(upscaledEncodeCount) hit \(upscaledCacheHitCount), chroma encode \(chromaEncodeCount) hit \(chromaCacheHitCount), gen slot build \(genSlotBuildCount) hit \(genSlotCacheHitCount), final-frame repeat hit \(finalFrameCacheHitCount) populate \(finalFrameCachePopulateCount) (Smooth Off repeats blit, grain per source frame), HDR VT endpoint hit \(hdrEndpointCacheHitCount) miss \(hdrEndpointCacheMissCount), bar-only clear \(barClearCount)"))
             quality.append(cont(String(format: "Cache rate: upscale encode %.0f/s hit %.0f/s, Temporal encode %.0f/s, gen slot build %.0f/s hit %.0f/s -- encode ~source fps = cached; ~draw fps = re-encoding every draw (gen build ~4x source fps at 24->120 is normal: each slot presented once)",
                                        upscaleEncodePerSec, upscaleHitPerSec,
                                        temporalEncodePerSec,
@@ -9375,20 +9386,56 @@ final class Renderer: NSObject, MTKViewDelegate {
         let gw = CVPixelBufferGetWidth(buffers[0])
         let gh = CVPixelBufferGetHeight(buffers[0])
         func endpoint(_ idx: Int, scratch: inout MTLTexture?) -> Bool {
+            // Cached conversion: phase idx is shared by the two
+            // adjacent exact-alpha slots, real next is next pair's
+            // real cur. Identity covers frame/phase, generation,
+            // size, intermediate format and EDR state (tone-map
+            // uniforms); RPU/peak ride on the frame PTS in the key.
+            // Same-queue order makes reuse/eviction safe: a later
+            // buffer overwriting a slot executes after every
+            // earlier buffer that read it.
+            let pb: CVPixelBuffer
+            let frame: VideoFrame
+            let identity: String
             if idx == -1 {
-                guard let pb = c.pixelBuffer,
-                      CVPixelBufferGetWidth(pb) == gw,
-                      CVPixelBufferGetHeight(pb) == gh else { return false }
-                return convertHDRBuffer(cmd: cmd, pb: pb, frame: c, out: &scratch)
+                guard let p = c.pixelBuffer,
+                      CVPixelBufferGetWidth(p) == gw,
+                      CVPixelBufferGetHeight(p) == gh else { return false }
+                pb = p; frame = c; identity = "real|\(c.pts)"
+            } else if idx == 3 {
+                guard let p = n.pixelBuffer,
+                      CVPixelBufferGetWidth(p) == gw,
+                      CVPixelBufferGetHeight(p) == gh else { return false }
+                pb = p; frame = n; identity = "real|\(n.pts)"
+            } else {
+                pb = buffers[idx]; frame = c
+                identity = "phase|\(genKey(c, n))|\(idx)"
             }
-            if idx == 3 {
-                guard let pb = n.pixelBuffer,
-                      CVPixelBufferGetWidth(pb) == gw,
-                      CVPixelBufferGetHeight(pb) == gh else { return false }
-                return convertHDRBuffer(cmd: cmd, pb: pb, frame: n, out: &scratch)
+            let key = "\(identity)|\(c.generation)|\(gw)x\(gh)"
+                + "|\(hdrIntermediateFormat.rawValue)"
+                + "|edr=\(edrActive)|\(String(format: "%.3f", edrHeadroom))"
+            if let hit = hdrEndpointCache.first(where: { $0.key == key }),
+               hit.tex.width == gw, hit.tex.height == gh,
+               hit.tex.pixelFormat == hdrIntermediateFormat {
+                scratch = hit.tex
+                hdrEndpointCacheHitCount += 1
+                return true
             }
-            return convertHDRBuffer(cmd: cmd, pb: buffers[idx], frame: c,
-                                    out: &scratch)
+            hdrEndpointCacheMissCount += 1
+            var converted: MTLTexture? = nil
+            guard convertHDRBuffer(cmd: cmd, pb: pb, frame: frame,
+                                   out: &converted),
+                  let converted else { return false }
+            // Keep the working set (real0/.25/.5/.75/real1 = 5,
+            // +1 carry); evict oldest, never the just-written.
+            hdrEndpointCache.removeAll { $0.key == key }
+            hdrEndpointCache.append((key: key, tex: converted))
+            if hdrEndpointCache.count > 6 {
+                hdrEndpointCache.removeFirst(
+                    hdrEndpointCache.count - 6)
+            }
+            scratch = converted
+            return true
         }
         let spec = Self.blendSpec(alpha)
         if buffers.count == 3, spec.w > 0.001, spec.w < 0.999,
@@ -11152,11 +11199,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             float y = u.polyCoef[base] + u.polyCoef[base+1]*v + u.polyCoef[base+2]*v*v;
             return saturate(y);
         }
+        // pow(x,k) as exp2(log2(x)*k): same math, SFU pair instead
+        // of the precise pow path (post kernel already does this
+        // for gamma->linear). This kernel runs centre+neighbour
+        // avg per pixel, so every pow here is paid twice at 4K.
+        static float pqPow(float x, float k) {
+            return x <= 0.0 ? 0.0 : exp2(log2(x) * k);
+        }
         static float pqEOTF(float e) {
             float m1 = 2610.0/16384.0, m2 = 2523.0/4096.0*128.0;
             float c1 = 3424.0/4096.0, c2 = 2413.0/4096.0*32.0, c3 = 2392.0/4096.0*32.0;
-            float ep = pow(max(e, 0.0), 1.0/m2);
-            return pow(max(ep - c1, 0.0) / max(c2 - c3*ep, 1e-6), 1.0/m1); // 0..1 = 0..10000 nits
+            float ep = pqPow(max(e, 0.0), 1.0/m2);
+            return pqPow(max(ep - c1, 0.0) / max(c2 - c3*ep, 1e-6), 1.0/m1); // 0..1 = 0..10000 nits
         }
         static float hlgEOTF(float e) {
             float a = 0.17883277, b = 0.28466892, c = 0.55991073;
@@ -11165,8 +11219,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         static float pqEncode(float nits) {
             float m1 = 2610.0/16384.0, m2 = 2523.0/4096.0*128.0;
             float c1 = 3424.0/4096.0, c2 = 2413.0/4096.0*32.0, c3 = 2392.0/4096.0*32.0;
-            float y = pow(max(nits, 0.0) / 10000.0, m1);
-            return pow((c1 + c2*y) / (1.0 + c3*y), m2);
+            float y = pqPow(max(nits, 0.0) / 10000.0, m1);
+            return pqPow((c1 + c2*y) / (1.0 + c3*y), m2);
         }
         // Restrained DV trim on display-normalized linear (1 = target
         // max), in normalized PQ domain: pq = PQ(disp*target)/PQ(target).
@@ -11179,6 +11233,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         // direction) as a luma-relative factor, clamped [0.75, 1.25].
         static float3 applyTrim(float3 disp, float targetNits,
                                 constant HDRUniforms &u) {
+            // Neutral trim is an exact identity: skip the whole
+            // PQ encode/affine/decode roundtrip (18 SFU/pixel,
+            // paid for centre and neighbour avg).
+            float sat0 = clamp(1.0 + 0.5 * (clamp(u.trimChroma, -0.5, 0.5)
+                                           + clamp(u.trimSaturation, -0.5, 0.5)),
+                              0.75, 1.25);
+            if (u.trimSlope == 1.0 && u.trimOffset == 0.0
+                && u.trimPower == 1.0 && sat0 == 1.0) return disp;
             float pqT = pqEncode(targetNits);
             float3 pq = float3(pqEncode(disp.r * targetNits),
                                pqEncode(disp.g * targetNits),
@@ -11186,14 +11248,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             float slope = clamp(1.0 + (u.trimSlope - 1.0) * 0.5, 0.9, 1.1);
             float offset = clamp(u.trimOffset, -0.5, 0.5) * 0.1;
             float power = clamp(1.0 + (u.trimPower - 1.0) * 0.5, 0.9, 1.1);
-            pq = pow(saturate(pq * slope + offset), float3(power));
+            pq = float3(pqPow(saturate(pq.r * slope + offset), power),
+                        pqPow(saturate(pq.g * slope + offset), power),
+                        pqPow(saturate(pq.b * slope + offset), power));
             float3 out = float3(pqEOTF(pq.r * pqT), pqEOTF(pq.g * pqT),
                                 pqEOTF(pq.b * pqT)) * 10000.0 / targetNits;
-            float sat = clamp(1.0 + 0.5 * (clamp(u.trimChroma, -0.5, 0.5)
-                                           + clamp(u.trimSaturation, -0.5, 0.5)),
-                              0.75, 1.25);
+            if (sat0 == 1.0) return max(out, float3(0.0));
             float luma = dot(out, float3(0.2627, 0.6780, 0.0593));
-            return max(mix(float3(luma), out, sat), float3(0.0));
+            return max(mix(float3(luma), out, sat0), float3(0.0));
         }
         // Float throughout: PQ EOTF, nits, gamut and RPU trims (half
         // would crush highlight steps, and EDR output exceeds 1.0).
@@ -11257,7 +11319,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 return disp * max(u.edrHeadroom, 1.0);
             }
             // BT.709 OETF (approx gamma)
-            return pow(saturate(disp), float3(1.0/2.2));
+            float3 d = saturate(disp);
+            return float3(pqPow(d.r, 1.0/2.2), pqPow(d.g, 1.0/2.2),
+                          pqPow(d.b, 1.0/2.2));
         }
         kernel void tonemap(texture2d<float, access::read> inTex [[texture(0)]],
                             texture2d<float, access::write> outTex [[texture(1)]],
@@ -12628,11 +12692,57 @@ final class Renderer: NSObject, MTKViewDelegate {
             if (count > 0.0)
                 accumTex.write(float4(sum / count, 1.0), gid);
         }
-        """
-        if let lib = try? device.makeLibrary(source: src, options: nil),
-           let fn = lib.makeFunction(name: "accumUpdate") {
-            finalEffectsPipeline = try? device.makeComputePipelineState(function: fn)
+        // Letterbox bars only: rect = x,y,w,h in drawable texels.
+        kernel void barClear(texture2d<float, access::write> tex [[texture(0)]],
+                             constant Uniforms &u [[buffer(0)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+            if (int(gid.x) >= u.rect.z || int(gid.y) >= u.rect.w) return;
+            tex.write(float4(0.0, 0.0, 0.0, 1.0),
+                      uint2(int2(gid) + u.rect.xy));
         }
+        """
+        if let lib = try? device.makeLibrary(source: src, options: nil) {
+            if let fn = lib.makeFunction(name: "accumUpdate") {
+                finalEffectsPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+            if let fn = lib.makeFunction(name: "barClear") {
+                barClearPipeline = try? device.makeComputePipelineState(function: fn)
+            }
+        }
+    }
+    // Black only the letterbox bars (top/bottom/left/right), not
+    // the whole drawable: post overwrites the content rect, so a
+    // full-screen render-pass clear wrote 3840x2160 rgba16Float
+    // (66 MB) per draw for 146 bar rows (prep 2.59 ms of the DV8
+    // 9.71 ms GPU avg, 2026-12-28). False = caller full-clears.
+    func encodeBarClear(cmd: MTLCommandBuffer, drawable: MTLTexture,
+                        offX: Int, offY: Int, outW: Int, outH: Int) -> Bool {
+        guard let barClearPipeline,
+              let enc = cmd.makeComputeCommandEncoder() else { return false }
+        struct Uniforms { var rect: SIMD4<Int32> }
+        let rects: [(Int, Int, Int, Int)] = [
+            (0, 0, drawable.width, offY), // top
+            (0, offY + outH, drawable.width,
+             drawable.height - offY - outH), // bottom
+            (0, offY, offX, outH), // left
+            (offX + outW, offY,
+             drawable.width - offX - outW, outH), // right
+        ]
+        enc.setComputePipelineState(barClearPipeline)
+        enc.setTexture(drawable, index: 0)
+        for (x, y, w, h) in rects where w > 0 && h > 0 {
+            var uniforms = Uniforms(rect: SIMD4<Int32>(
+                Int32(x), Int32(y), Int32(w), Int32(h)))
+            enc.setBytes(&uniforms,
+                         length: MemoryLayout<Uniforms>.size, index: 0)
+            enc.dispatchThreads(
+                MTLSize(width: w, height: h, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: 16, height: 16, depth: 1))
+        }
+        enc.endEncoding()
+        barClearCount += 1
+        return true
     }
     // nil = blur off / not playing (paused/static stills stay clean;
     // accumulation resets for the next play). Zero cost when nil:
@@ -13555,9 +13665,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         var stageWorkSnapshot = workSnapshot()
         let drawWorkSnapshot = stageWorkSnapshot
+        var stagesRunThisDraw: Set<String> = []
         var graphWorkLabels: [String: String] = [:]
         func commitStage(final: Bool) {
             let name = currentStage
+            stagesRunThisDraw.insert(name)
+            let ranStages = stagesRunThisDraw
             let buf = cmd
             let work = workLabel(since: stageWorkSnapshot,
                                  stage: name)
@@ -13582,6 +13695,21 @@ final class Renderer: NSObject, MTKViewDelegate {
                 stageBox.noteSpan(start: b.gpuStartTime,
                                   end: b.gpuEndTime)
                 if final {
+                    // Stages that did not run this draw decay to
+                    // zero instead of reporting a stale EMA from an
+                    // earlier combo (DV8 log: Blur Off still showed
+                    // blur 1.24 ms; pass sum exceeded GPU total by
+                    // exactly that). Graph nodes insert via
+                    // graphNodeMs into the same stage names.
+                    for stage in ["scaler", "warp", "post", "blur", "prep"]
+                    where !ranStages.contains(stage) {
+                        if let avg = self.gpuStageMsAvg[stage] {
+                            self.gpuStageMsAvg[stage] = avg * 0.95
+                        }
+                        if let peak = self.gpuStageMsPeak[stage] {
+                            self.gpuStageMsPeak[stage] = peak * 0.98
+                        }
+                    }
                     // Off-present spread work (gen slot prebuild /
                     // upcoming upscale) is real GPU work: add it
                     // back into this draw's busy total so Stats and
@@ -13949,10 +14077,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         // Final-frame cache eligibility: paused/static always (alpha and
         // frame frozen); playing only when the same source frame would be
-        // re-rendered identically (Smooth Off + Spatial + no animated
-        // grain — Temporal accumulation and grain must keep evolving).
+        // re-rendered identically (Smooth Off + bypass/Spatial + blur
+        // off; Temporal accumulation must keep evolving). Film grain
+        // no longer defeats the cache: the cached drawable freezes
+        // one grain pattern per SOURCE frame and the next source
+        // frame gets a new pattern -- film grain at source rate,
+        // not display rate. Excluding grain re-ran the full 4K HDR
+        // fused tone-map+post 5x per 24fps frame at 120Hz (DV8 log
+        // 2026-12-28: Bypass/Smooth Off/Blur Off/Film still GPU
+        // 9.71 avg, post 7.14 + prep 2.59, Draw 117.8).
         let pausedOrStatic = staticFrame != nil || (player?.isPaused ?? false)
-        let repeatFrameCacheable = smoothMode == .off && postProfile.params.grain == 0
+        let repeatFrameCacheable = smoothMode == .off
             && effectiveMotionBlur == .off // accumulation must keep evolving
             && (scalerBypass || effectiveScalerMode == .spatial)
         let cacheEligible = !screenshotRequested && !forcePresentAfterSeek && curFrame != nil
@@ -13968,6 +14103,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             "\(drawW)x\(drawH)", "\(outW)x\(outH)+\(offX)+\(offY)",
             "\(srcTex.width)x\(srcTex.height)", "\(srcTex.pixelFormat.rawValue)",
             "\(flowReady)", "\(pairCut)", "\(edrActive)",
+            String(format: "%.3f", edrHeadroom),
             sdrExpansion.rawValue, effectiveMotionBlur.rawValue,
             "\(scalerMode)", "\(forceScalerBypass)",
             "\(vtMatchEnabled)", "\(vtStabStrength)",
@@ -13997,6 +14133,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // MetalFX+post. Subtitles/stats/UI are AppKit layers above.
             blit.copy(from: cachedFrameTexture, to: drawable.texture)
             blit.endEncoding()
+            finalFrameCacheHitCount += 1
             hasPresentedGoodFrame = true
             finishDraw(); return
         }
@@ -14154,12 +14291,20 @@ final class Renderer: NSObject, MTKViewDelegate {
             && outW == drawW && outH == drawH
             && (scalerBypass || midTexture != nil)
         if !fillsDrawable {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawable.texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            cmd.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+            // Bars only when post will write the content rect;
+            // otherwise (no scaler output yet) full black as before.
+            let contentWillWrite = scalerBypass || midTexture != nil
+            if !contentWillWrite
+                || !encodeBarClear(cmd: cmd, drawable: drawable.texture,
+                                   offX: offX, offY: offY,
+                                   outW: outW, outH: outH) {
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = drawable.texture
+                pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+                pass.colorAttachments[0].storeAction = .store
+                cmd.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+            }
         }
 
         if !scalerBypass && midTexture == nil {
@@ -14203,6 +14348,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         func graphNodeMs(_ name: String, _ ms: Double,
                          _ gpuStart: Double, _ gpuEnd: Double,
                          _ label: String) {
+            stagesRunThisDraw.insert(
+                name == "blurAccum" ? "blur"
+                : name == "warp+post" ? "post" : name)
             self.gpuStatsLock.lock()
             stageBox.totalMs += ms
             stageBox.noteSpan(start: gpuStart, end: gpuEnd)
@@ -15995,6 +16143,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 blit.copy(from: drawable.texture, to: cachedFrameTexture)
                 blit.endEncoding()
                 cachedFrameKey = frameCacheKey
+                finalFrameCachePopulateCount += 1
             }
         }
         if screenshotRequested {
@@ -16222,8 +16371,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         let spreadOversizeEarlyUpcoming = upcomingDeadlineNear
             && !upcomingDeadlineLast && !spreadSlotPending
             && spreadUpcomingAvg > spreadNominal
-        let spreadWanted = (spreadFit || spreadPeakOnly
-            || spreadStacking || spreadMandatory)
+        // Admission is only counted/decided when spread work
+        // actually exists (pending slot or upcoming deadline);
+        // otherwise fit/rescue/stacking "admitted" thousands of
+        // empty buffers in the DV8 Smooth Off log (admitted
+        // 10688, precomputed 0) and hid the real state.
+        let spreadHasWork = spreadSlotPending || upcomingDeadlineNear
+        let spreadWanted = spreadHasWork
+            && (spreadFit || spreadPeakOnly
+                || spreadStacking || spreadMandatory)
             && !spreadOversizeEarlyUpcoming
         let spreadAllowed = spreadWanted && spreadInFlight == 0
         if staticFrame == nil, !(player?.isPaused ?? true),

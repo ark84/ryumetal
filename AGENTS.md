@@ -78,6 +78,13 @@ Current invariants only — history lives in git log.
   residual, static-tile skipping, mip-band detail extract,
   eighth-phase VT, quarter-res blur, governor/adaptive.
 - Alpha monotonic within a pair, no exemption at 1.0.
+- Smooth Off repeat draws blit the final-frame cache in every
+  post profile: Film grain is per source frame, never a reason
+  to re-run tone-map+post at display rate. Letterbox clear
+  writes bars only when post writes the content rect.
+- HDR VT endpoint conversions are cached by identity (phase
+  shared by adjacent slots, real next carried to next pair);
+  key includes generation/size/format/EDR state.
 
 ## Cache / GPU invariants
 
@@ -95,7 +102,10 @@ Current invariants only — history lives in git log.
   `sampleCounters` on `atStageBoundary` (Metal abort).
   On M4 the shared-buffer total is the honest number.
 - Any feature that can silently not run needs hit/applied
-  counters in Log. Averages hide dead paths.
+  counters in Log. Averages hide dead paths. Stage EMAs decay
+  on draws where the stage did not run — a stale blur/post
+  number from an earlier combo is a reporting bug. Spread
+  admission is counted only when spread work exists.
 - EOF waits for seek/track/stop, never spins; clock capped
   at EOF.
 

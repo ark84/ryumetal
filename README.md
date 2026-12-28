@@ -28,7 +28,10 @@ mapping present at up to 120 fps.
   phases and the real endpoints.
 - **Post** — Anime / Film / Off profiles: sharpen, deband, chroma
   reconstruction, grain (Film). Motion blur mixes the previous
-  frame at half resolution.
+  frame at half resolution. With Smooth Off, repeated draws of
+  the same source frame blit a cached final frame instead of
+  re-running tone-map + post at display rate; Film grain gets a
+  new pattern per source frame, not per vsync.
 - **HDR** — PQ/HLG tone mapping to an EDR `rgba16Float` surface
   when the display reports headroom. Dolby Vision Profile 8 RPU
   trims (L8/L2) are applied on the Mac; Profile 5 colour is
@@ -113,7 +116,9 @@ model: `~/Library/Application Support/RyuMetal/RIFE.mlpackage`.
 - **No auto quality degrade.** Settings are always the user's;
   heavy scenes (e.g. Temporal + VT + Blur High at 4K120) can
   exceed an M4's GPU budget and drop fps. Stats says so plainly;
-  a lighter scaler or lower Blur is the user's lever.
+  a lighter scaler or lower Blur is the user's lever. Native
+  4K HDR with VT interpolation still runs a full 4K post pass
+  per presented slot; that is the remaining cost floor.
 - Brief (~1 s) picture settling after seek in Temporal/VT-SR is
   known and accepted.
 - Links Homebrew FFmpeg dynamically, ad-hoc signed, not
