@@ -70,9 +70,13 @@ mapping present at up to 120 fps.
   output (playing or paused) resyncs at the current position, so
   Play resumes immediately. No Atmos
   object rendering or bitstream passthrough.
-- Subtitles: embedded text tracks (SRT/ASS/mov_text), external
-  same-basename `.srt`/`.ass` sidecars auto-loaded, delay adjust.
-  Bitmap subtitles (PGS/DVD/DVB) are detected but not rendered.
+- Subtitles: embedded text tracks (SRT/ASS/mov_text) and bitmap
+  tracks (PGS/DVD/DVB/XSUB, rendered as an image overlay scaled
+  from the subtitle canvas into the letterboxed picture; text is
+  preferred when a file offers both), external same-basename
+  `.srt`/`.ass` sidecars auto-loaded, delay adjust. No
+  forced-only filtering: a bitmap track shows every cue it
+  carries.
 - Chapters, seek-bar scene thumbnails, history, per-file resume
   (position, volume, speed, tracks, picture settings), auto-play
   next episode, screenshots (EDR highlights soft-rolled, not

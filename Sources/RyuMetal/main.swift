@@ -20,7 +20,8 @@ import CFFmpeg
 
 // RyuMetal: FFmpeg decode (VideoToolbox hw, software fallback) -> BGRA texture
 // -> chroma reconstruction -> MetalFX temporal/spatial upscale -> madVR post.
-// Audio via AVAudioEngine, audio clock is master. Embedded text subtitles overlay.
+// Audio via AVAudioEngine, audio clock is master. Embedded text and
+// bitmap (PGS/DVD/DVB/XSUB) subtitles overlay.
 
 struct DOVIParams {
     var hasRPU = false
@@ -104,7 +105,24 @@ struct VideoFrame {
     var dovi = DOVIParams()
 }
 struct SubtitleCue { var start: Double; var end: Double; var text: String }
-struct TrackInfo { var index: Int; var label: String; var isTextSubtitle: Bool }
+// Bitmap subtitle cue (PGS/DVD/DVB/XSUB): palette-indexed rects
+// converted at decode time to premultiplied RGBA, positioned in
+// subtitle-canvas coordinates (canvas size stored per cue; the
+// renderer scales canvas -> letterboxed video display rect).
+struct BitmapSubtitleRect {
+    var x: Int; var y: Int; var w: Int; var h: Int
+    var rgba: Data // premultiplied RGBA, w*h*4, top row first
+}
+struct BitmapSubtitleCue {
+    var id: Int // decode sequence; renderer cache identity
+    var start: Double; var end: Double
+    var canvasW: Int; var canvasH: Int
+    var rects: [BitmapSubtitleRect]
+}
+struct TrackInfo {
+    var index: Int; var label: String
+    var isTextSubtitle: Bool; var isBitmapSubtitle: Bool
+}
 struct ChapterInfo { var title: String; var start: Double; var end: Double }
 struct PlaybackStats {
     var videoCodec = "-", audioCodec = "-", subtitleLabel = "Off"
@@ -116,6 +134,7 @@ struct PlaybackStats {
     var audioOutputRate = 0 // stereo float32 output rate (native, clamped)
     var queueDepth = 0
     var queueCap = 0
+    var bitmapCuesDecoded = 0 // AI DETAIL counter (Log only)
     var bufferSeconds: Double = 0 // queued video span (lookahead)
     var decodeMsAvg: Double = 0
 }
@@ -352,6 +371,9 @@ final class Player {
     let lock = NSCondition()
     var videoQueue: [VideoFrame] = []
     var cues: [SubtitleCue] = []
+    var bitmapCues: [BitmapSubtitleCue] = [] // guarded by lock, like cues
+    var bitmapCueSeq = 0 // decode thread only: cue identity
+    var bitmapCuesDecoded = 0 // guarded by lock (AI DETAIL counter)
     var paused = false
     var stopFlag = false
     var seekRequest: Double? = nil
@@ -625,7 +647,8 @@ final class Player {
     }
     func requestSubtitleTrack(_ idx: Int) { // -1 = off
         let target = max(0, clock() - 0.3)
-        lock.lock(); seekGeneration += 1; subtitleSwitchRequest = idx; cues.removeAll()
+        lock.lock(); seekGeneration += 1; subtitleSwitchRequest = idx
+        cues.removeAll(); bitmapCues.removeAll()
         if paused { pausedSeekTarget = target; pausedSeekGeneration = seekGeneration; pausedSeekReady = false }
         lock.broadcast(); lock.unlock()
     }
@@ -670,6 +693,7 @@ final class Player {
             st.bufferSeconds = max(0, last.pts - first.pts + frameDur)
         }
         st.decodeMsAvg = decodeMsAvg
+        st.bitmapCuesDecoded = bitmapCuesDecoded
         return st
     }
     // Decode thread only: refresh codec/res/fps/bitrate/audio/sub stats.
@@ -951,7 +975,9 @@ final class Player {
               let v = e.pointee.value else { return "" }
         return String(cString: v)
     }
-    // 0 = text subtitle we can render, 1 = unknown, 2 = bitmap (PGS/DVD/DVB: no text)
+    // 0 = text, 1 = unknown, 2 = bitmap (PGS/DVD/DVB/XSUB). Both
+    // text and bitmap render; rank only prefers text when a file
+    // offers both, a sole bitmap track still auto-selects.
     func subtitleCodecRank(_ id: AVCodecID) -> Int {
         switch id {
         case AV_CODEC_ID_ASS, AV_CODEC_ID_SUBRIP, AV_CODEC_ID_MOV_TEXT,
@@ -986,8 +1012,8 @@ final class Player {
             let lang = streamLanguage(st)
             var score = prefs.firstIndex(of: lang) ?? 99
             if type == AVMEDIA_TYPE_SUBTITLE {
-                // A bitmap (PGS) track in the preferred language must not
-                // beat a text track: bitmap rects carry no text at all.
+                // Text preferred over bitmap (crisper, restylable);
+                // a sole bitmap track still auto-selects.
                 score += subtitleCodecRank(par.pointee.codec_id) * 1000
             }
             if score < bestScore { bestScore = score; first = i }
@@ -1183,29 +1209,34 @@ final class Player {
             let labelParts = [lang.isEmpty ? nil : lang, title.isEmpty ? nil : title, name].compactMap { $0 }
             let label = "#\(i) " + labelParts.joined(separator: " · ")
             if par.pointee.codec_type == AVMEDIA_TYPE_AUDIO {
-                aTracks.append(TrackInfo(index: i, label: label, isTextSubtitle: false))
+                aTracks.append(TrackInfo(index: i, label: label,
+                                         isTextSubtitle: false,
+                                         isBitmapSubtitle: false))
             } else if par.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE {
                 let rank = subtitleCodecRank(par.pointee.codec_id)
                 sTracks.append(TrackInfo(index: i,
-                                         label: label + (rank == 2 ? " (bitmap, unsupported)" : ""),
-                                         isTextSubtitle: rank == 0))
+                                         label: label + (rank == 2 ? " (bitmap)" : ""),
+                                         isTextSubtitle: rank == 0,
+                                         isBitmapSubtitle: rank == 2))
             }
         }
         loadSidecarSubtitles()
         if !externalCues.isEmpty {
             sTracks.append(TrackInfo(index: -2, label: "External: \(externalSubName)",
-                                     isTextSubtitle: true))
+                                     isTextSubtitle: true,
+                                     isBitmapSubtitle: false))
             if preferredSubtitleTrack == -2 || (sStream < 0 && preferredSubtitleTrack == nil) {
                 sStream = -2
                 lock.lock(); cues = externalCues; lock.unlock()
             }
         }
-        lock.lock(); audioTracks = aTracks; subtitleTracks = sTracks; lock.unlock()
+        lock.lock(); audioTracks = aTracks; subtitleTracks = sTracks
+        bitmapCues.removeAll(); bitmapCuesDecoded = 0; lock.unlock()
         refreshStatsMetadata()
         print("RyuMetal open v=\(vStream) a=\(aStream) s=\(sStream) dur=\(duration) hw=\(hwDevice != nil)")
         if sStream >= 0, let st = fmt.pointee.streams?[sStream], let par = st.pointee.codecpar,
            subtitleCodecRank(par.pointee.codec_id) == 2 {
-            print("RyuMetal WARNING: chosen subtitle stream \(sStream) is bitmap (\(codecName(par.pointee.codec_id))); no text will render")
+            print("RyuMetal subtitle stream \(sStream) is bitmap (\(codecName(par.pointee.codec_id))); rendering bitmap overlay")
         }
         fflush(stdout)
         return true
@@ -1809,6 +1840,87 @@ final class Player {
         }
         lock.unlock()
     }
+    // Bitmap display sets replace what is on screen: an empty /
+    // all-transparent set (PGS clear) ends every open bitmap cue
+    // at that time, same role as mov_text's empty sample.
+    func endBitmapCues(at t: Double) {
+        lock.lock()
+        for i in bitmapCues.indices
+        where bitmapCues[i].start < t && bitmapCues[i].end > t {
+            bitmapCues[i].end = t
+        }
+        lock.unlock()
+    }
+    // Subtitle canvas the rect coordinates live in: decoder size
+    // (PGS/DVB carry it, e.g. 1920x1080), else video size, else
+    // 1920x1080. Stored per cue so a mid-file change can't move
+    // already-decoded cues.
+    func subtitleCanvasSize() -> (w: Int, h: Int) {
+        if let sCtx {
+            let w = Int(sCtx.pointee.width), h = Int(sCtx.pointee.height)
+            if w > 0, h > 0, w <= 8192, h <= 8192 { return (w, h) }
+        }
+        if let vCtx {
+            let w = Int(vCtx.pointee.width), h = Int(vCtx.pointee.height)
+            if w > 0, h > 0, w <= 8192, h <= 8192 { return (w, h) }
+        }
+        return (1920, 1080)
+    }
+    // One SUBTITLE_BITMAP rect -> premultiplied RGBA. The rect is
+    // PAL8: data.0 = palette indices (linesize.0 stride),
+    // data.1 = 256-entry palette of native UInt32
+    // (A<<24)|(R<<16)|(G<<8)|B (FFmpeg pixfmt.h PAL8/RGB32).
+    // Pixels are copied out here, before avsubtitle_free.
+    // Returns nil for out-of-bounds geometry; a fully transparent
+    // rect converts fine and the caller treats it as a clear.
+    func convertBitmapRect(_ rect: UnsafeMutablePointer<AVSubtitleRect>)
+        -> BitmapSubtitleRect? {
+        let x = Int(rect.pointee.x), y = Int(rect.pointee.y)
+        let w = Int(rect.pointee.w), h = Int(rect.pointee.h)
+        guard w > 0, h > 0, w <= 4096, h <= 4096,
+              w * h <= 8_388_608, // 4K pixels; a cue is not a frame
+              x >= -4096, x <= 8192, y >= -4096, y <= 8192,
+              let indices = rect.pointee.data.0,
+              let paletteBytes = rect.pointee.data.1
+        else { return nil }
+        let stride = Int(rect.pointee.linesize.0)
+        guard stride >= w, stride <= 65536 else { return nil }
+        // nb_colors is the palette entries in use; decoders that
+        // leave it 0 / out of range still allocate the full
+        // 1024-byte PAL8 palette in data.1.
+        let nb = Int(rect.pointee.nb_colors)
+        let colors = (nb >= 1 && nb <= 256) ? nb : 256
+        var palette = [UInt32](repeating: 0, count: 256)
+        paletteBytes.withMemoryRebound(to: UInt32.self, capacity: 256) {
+            for i in 0..<256 { palette[i] = $0[i] }
+        }
+        var rgba = Data(count: w * h * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?
+                .assumingMemoryBound(to: UInt8.self) else { return }
+            for row in 0..<h {
+                let src = indices.advanced(by: row * stride)
+                var d = dst.advanced(by: row * w * 4)
+                for col in 0..<w {
+                    let idx = Int(src[col])
+                    if idx < colors {
+                        let p = palette[idx]
+                        let a = UInt32(p >> 24)
+                        if a > 0 {
+                            // Premultiply: NSBitmapImageRep
+                            // default is premultiplied RGBA.
+                            d[0] = UInt8(((p >> 16) & 0xFF) * a / 255)
+                            d[1] = UInt8(((p >> 8) & 0xFF) * a / 255)
+                            d[2] = UInt8((p & 0xFF) * a / 255)
+                            d[3] = UInt8(a)
+                        }
+                    }
+                    d = d.advanced(by: 4)
+                }
+            }
+        }
+        return BitmapSubtitleRect(x: x, y: y, w: w, h: h, rgba: rgba)
+    }
 
     func handleSubtitle(_ pkt: UnsafeMutablePointer<AVPacket>) {
         guard let sCtx else { return }
@@ -1846,8 +1958,18 @@ final class Player {
         if end <= start { end = start + 4 }
         end = min(end, start + 30)
         var texts: [String] = []
+        var bitmapRects: [BitmapSubtitleRect] = []
+        var sawBitmapRect = false
         var rectTypes: [Int] = []
-        guard sub.num_rects >= 0, sub.num_rects <= 16, sub.rects != nil else { return }
+        guard sub.num_rects >= 0, sub.num_rects <= 16 else { return }
+        if sub.num_rects == 0 {
+            // Empty display set = clear (PGS). Ends open bitmap
+            // cues here instead of at their fallback end.
+            endBitmapCues(at: start)
+            if isMovTextSubtitle { endCues(at: start) }
+            return
+        }
+        guard sub.rects != nil else { return }
         for i in 0..<Int(sub.num_rects) {
             guard let rect = sub.rects?[i] else { continue }
             rectTypes.append(Int(rect.pointee.type.rawValue))
@@ -1858,21 +1980,69 @@ final class Player {
             case SUBTITLE_TEXT:
                 if let t = rect.pointee.text { texts.append(cleanSubtitleText(stripHTMLTags(String(cString: t)))) }
                 else if let a = rect.pointee.ass { texts.append(stripASS(String(cString: a))) }
+            case SUBTITLE_BITMAP:
+                sawBitmapRect = true
+                if let converted = convertBitmapRect(rect) {
+                    bitmapRects.append(converted)
+                }
             default:
-                // bitmap rect: no text fields; try anyway, else ignore
                 if let t = rect.pointee.text { texts.append(cleanSubtitleText(stripHTMLTags(String(cString: t)))) }
                 else if let a = rect.pointee.ass { texts.append(stripASS(String(cString: a))) }
             }
         }
         let text = texts.filter { !$0.isEmpty }.joined(separator: "\n")
+        // Visible = at least one pixel with alpha > 0 (premultiplied
+        // RGBA: alpha byte of each pixel). An all-transparent set
+        // is a clear, exactly like num_rects == 0.
+        let visibleRects = bitmapRects.filter { rect in
+            rect.rgba.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?
+                    .assumingMemoryBound(to: UInt8.self) else { return false }
+                var i = 3
+                while i < raw.count {
+                    if base[i] > 0 { return true }
+                    i += 4
+                }
+                return false
+            }
+        }
         if checkpointSubCue < 3 {
             checkpointSubCue += 1
-            print("RyuMetal checkpoint subcue #\(checkpointSubCue) rects=\(sub.num_rects) types=\(rectTypes) len=\(text.count)"); fflush(stdout)
+            print("RyuMetal checkpoint subcue #\(checkpointSubCue) rects=\(sub.num_rects) types=\(rectTypes) len=\(text.count) bitmapRects=\(visibleRects.count)"); fflush(stdout)
         }
         if subLogCount < 8 {
             subLogCount += 1
-            print("RyuMetal sub cue stream=\(sStream) rects=\(sub.num_rects) types=\(rectTypes) start=\(start) end=\(end) clock=\(clock()) text=\"\(text.prefix(60))\"")
+            print("RyuMetal sub cue stream=\(sStream) rects=\(sub.num_rects) types=\(rectTypes) start=\(start) end=\(end) clock=\(clock()) text=\"\(text.prefix(60))\" bitmapRects=\(visibleRects.count)")
             fflush(stdout)
+        }
+        if !visibleRects.isEmpty {
+            let canvas = subtitleCanvasSize()
+            bitmapCueSeq += 1
+            let cue = BitmapSubtitleCue(id: bitmapCueSeq, start: start,
+                                        end: end, canvasW: canvas.w,
+                                        canvasH: canvas.h,
+                                        rects: visibleRects)
+            lock.lock()
+            // A new display set replaces the previous one: no
+            // bitmap cue outlives the next set's start.
+            for i in bitmapCues.indices
+            where bitmapCues[i].start < start && bitmapCues[i].end > start {
+                bitmapCues[i].end = start
+            }
+            bitmapCues.append(cue)
+            bitmapCues.sort { $0.start < $1.start }
+            if bitmapCues.count > 400 {
+                bitmapCues.removeFirst(bitmapCues.count - 400)
+            }
+            bitmapCuesDecoded += 1
+            lock.unlock()
+            return
+        }
+        if sawBitmapRect && text.isEmpty {
+            // Bitmap set with nothing visible (all transparent, or
+            // every rect out of bounds): clear what is showing.
+            endBitmapCues(at: start)
+            return
         }
         guard !text.isEmpty else { if isMovTextSubtitle { endCues(at: start) }; return }
         lock.lock()
@@ -1898,6 +2068,7 @@ final class Player {
         lock.lock()
         videoQueue.removeAll()
         cues = sStream == -2 ? externalCues : []
+        bitmapCues.removeAll()
         audioBasePTS = nil
         finished = false
         ended = false
@@ -1951,7 +2122,8 @@ final class Player {
                     var sc = sCtx; avcodec_free_context(&sc); sCtx = nil
                     subLogCount = 0
                     if idx == -2 {
-                        lock.lock(); cues = externalCues; lock.unlock()
+                        lock.lock(); cues = externalCues
+                        bitmapCues.removeAll(); lock.unlock()
                     } else if idx >= 0 {
                         sCtx = openCodec(stream: idx, hw: false)
                         sTimeBase = fmt.pointee.streams![idx]!.pointee.time_base
@@ -2222,6 +2394,16 @@ final class Player {
         // show, start order, one per line.
         return cues.filter { t >= $0.start && t <= $0.end }
             .map(\.text).joined(separator: "\n")
+    }
+    // Active bitmap cue at clock (same delay rule as text), or
+    // nil. Latest-starting wins if sets somehow overlap; the
+    // returned copy shares pixel Data (copy-on-write), so the
+    // renderer holding it across draws is cheap.
+    func bitmapSubtitleCue(clock: Double) -> BitmapSubtitleCue? {
+        lock.lock(); defer { lock.unlock() }
+        if sStream < 0 { return nil }
+        let t = clock - subtitleDelay // +delay = subtitles shown later
+        return bitmapCues.last { t >= $0.start && t <= $0.end }
     }
     var isFinishedDrained: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -2905,6 +3087,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     var midTexture: MTLTexture?
     var subtitleLabel: NSTextField?
     var lastSubtitle = "\u{1}"
+    // Bitmap subtitle overlay: weak ref set at creation site
+    // (top-level lets are not in scope inside types). Image is
+    // rebuilt only when cue identity / view size changes.
+    weak var bitmapSubtitleView: NSImageView?
+    var lastBitmapSubtitleKey = ""
+    var lastBitmapCueShownID = -1
+    var bitmapCuesShownCount = 0 // AI DETAIL counter (Log only)
     // Post-process profiles (middle-click / Post button cycles):
     // Anime = chroma reconstruction + strong deband/sharpen + mild sigmoid
     // Film  = no chroma sharpen, light deband/sharpen, no sigmoid, slight grain
@@ -5259,6 +5448,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 audio.append(row("Audio", st.audioCodec))
             }
             audio.append(row("Subs", st.subtitleLabel))
+            audio.append(cont("bitmap subtitle cues decoded \(st.bitmapCuesDecoded), shown \(bitmapCuesShownCount) (decoded counts visible display sets; shown counts cue changes put on screen)"))
             sections.append(section("AUDIO", audio))
             gpuStatsLock.lock(); let gpuAvg = gpuMsAvg
             let gpuWait = gpuWaitMsAvg, gpuIdle = gpuIdleMsAvg
@@ -13713,6 +13903,127 @@ final class Renderer: NSObject, MTKViewDelegate {
             .paragraphStyle: para,
         ])
     }
+    // Bitmap subtitle overlay update, called from draw beside the
+    // text label. Rebuilds the composited image only when the cue
+    // identity or the view/frame size changes (cache key), never
+    // per draw. Rects are scaled from subtitle-canvas coordinates
+    // into the letterboxed video display rect: the same aspect-fit
+    // as draw's letterbox (scale = min(w/srcW, h/srcH), centred),
+    // computed in view points from curFrame dims. Container coords
+    // are bottom-left origin, canvas coords top-left, hence the
+    // y flip through displayRect.maxY.
+    func updateBitmapSubtitle(cue: BitmapSubtitleCue?,
+                              viewBounds: NSRect) {
+        guard let view = bitmapSubtitleView else { return }
+        let frameW = curFrame?.width ?? 0, frameH = curFrame?.height ?? 0
+        let key = "\(cue?.id ?? -1)|\(Int(viewBounds.width))x\(Int(viewBounds.height))|\(frameW)x\(frameH)"
+        if key == lastBitmapSubtitleKey { return }
+        lastBitmapSubtitleKey = key
+        guard let cue, cue.canvasW > 0, cue.canvasH > 0,
+              !cue.rects.isEmpty, viewBounds.width > 0,
+              viewBounds.height > 0 else {
+            view.isHidden = true; view.image = nil
+            lastBitmapCueShownID = -1
+            return
+        }
+        var minX = Int.max, minY = Int.max, maxX = Int.min, maxY = Int.min
+        for r in cue.rects {
+            minX = min(minX, r.x); minY = min(minY, r.y)
+            maxX = max(maxX, r.x + r.w); maxY = max(maxY, r.y + r.h)
+        }
+        let unionW = maxX - minX, unionH = maxY - minY
+        guard unionW > 0, unionH > 0, unionW <= 8192, unionH <= 8192,
+              unionW * unionH <= 16_777_216 else {
+            view.isHidden = true; view.image = nil
+            lastBitmapCueShownID = -1
+            return
+        }
+        // Composite rects (premultiplied RGBA, src-over) into one
+        // union image; rects normally do not overlap.
+        var rgba = Data(count: unionW * unionH * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?
+                .assumingMemoryBound(to: UInt8.self) else { return }
+            for r in cue.rects {
+                r.rgba.withUnsafeBytes { srcRaw in
+                    guard let src = srcRaw.baseAddress?
+                        .assumingMemoryBound(to: UInt8.self),
+                      srcRaw.count >= r.w * r.h * 4 else { return }
+                    for row in 0..<r.h {
+                        var s = src.advanced(by: row * r.w * 4)
+                        var d = dst.advanced(
+                            by: ((r.y - minY + row) * unionW
+                                 + (r.x - minX)) * 4)
+                        for _ in 0..<r.w {
+                            let sa = UInt32(s[3])
+                            if sa == 255 {
+                                d[0] = s[0]; d[1] = s[1]
+                                d[2] = s[2]; d[3] = s[3]
+                            } else if sa > 0 {
+                                let inv = 255 - sa
+                                d[0] = UInt8(UInt32(s[0])
+                                    + UInt32(d[0]) * inv / 255)
+                                d[1] = UInt8(UInt32(s[1])
+                                    + UInt32(d[1]) * inv / 255)
+                                d[2] = UInt8(UInt32(s[2])
+                                    + UInt32(d[2]) * inv / 255)
+                                d[3] = UInt8(sa
+                                    + UInt32(d[3]) * inv / 255)
+                            }
+                            s = s.advanced(by: 4)
+                            d = d.advanced(by: 4)
+                        }
+                    }
+                }
+            }
+        }
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: unionW,
+            pixelsHigh: unionH, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: unionW * 4,
+            bitsPerPixel: 32),
+              let repData = rep.bitmapData else {
+            view.isHidden = true; view.image = nil
+            return
+        }
+        rgba.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(repData, base, unionW * unionH * 4)
+            }
+        }
+        // Letterboxed video display rect in view points (mirrors
+        // draw's drawable-space letterbox fit). No frame yet: the
+        // whole view is the display rect.
+        var display = viewBounds
+        if frameW > 0, frameH > 0 {
+            let scale = min(viewBounds.width / CGFloat(frameW),
+                            viewBounds.height / CGFloat(frameH))
+            let outW = CGFloat(frameW) * scale
+            let outH = CGFloat(frameH) * scale
+            display = NSRect(x: viewBounds.minX
+                                + (viewBounds.width - outW) / 2,
+                             y: viewBounds.minY
+                                + (viewBounds.height - outH) / 2,
+                             width: outW, height: outH)
+        }
+        let sx = display.width / CGFloat(cue.canvasW)
+        let sy = display.height / CGFloat(cue.canvasH)
+        let frame = NSRect(
+            x: display.minX + CGFloat(minX) * sx,
+            y: display.maxY - CGFloat(minY + unionH) * sy,
+            width: CGFloat(unionW) * sx,
+            height: CGFloat(unionH) * sy)
+        let image = NSImage(size: frame.size)
+        image.addRepresentation(rep)
+        view.image = image
+        view.frame = frame
+        view.isHidden = false
+        if cue.id != lastBitmapCueShownID {
+            lastBitmapCueShownID = cue.id
+            bitmapCuesShownCount += 1
+        }
+    }
     static let videoExtensions: Set<String> = ["mkv","mp4","mov","m4v","avi","webm","ts","m2ts","wmv","flv"]
     static let imageExtensions: Set<String> = ["jpg","jpeg","png","webp"]
     static func isImage(_ url: URL) -> Bool { imageExtensions.contains(url.pathExtension.lowercased()) }
@@ -13794,6 +14105,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         accumValid = false; accumLastPTS = -1
         startThumbnails(url: Self.isImage(url) ? nil : url)
         subtitleLabel?.isHidden = true; lastSubtitle = "\u{1}"; lastSubtitleRenderKey = ""
+        bitmapSubtitleView?.isHidden = true; bitmapSubtitleView?.image = nil
+        lastBitmapSubtitleKey = ""; lastBitmapCueShownID = -1
+        bitmapCuesShownCount = 0
         if Self.isImage(url) {
             player = nil
             let st = StateStore.load()[url.path]
@@ -14473,8 +14787,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             if upload(staticFrame, into: &srcTexture) { awaitingCompleteFrame = false }
             resetScalerHistoriesForTransition()
         }
-        // subtitle overlay
-        let sub = player?.subtitleText(clock: clock) ?? ""
+        // subtitle overlay. Bitmap and text never show together:
+        // an active bitmap cue wins (it is the authored picture;
+        // text from the same track would double the line).
+        let bitmapCue = player?.bitmapSubtitleCue(clock: clock)
+        updateBitmapSubtitle(cue: bitmapCue, viewBounds: view.bounds)
+        let sub = bitmapCue != nil
+            ? "" : (player?.subtitleText(clock: clock) ?? "")
         // Subtitle rendering cache: rebuild the attributed string only
         // when text or label size (wrap) actually changes.
         let subKey = "\(sub)|\(Int(view.bounds.width))x\(Int(view.bounds.height))"
@@ -18639,6 +18958,15 @@ view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 view.framebufferOnly = false // screenshot blit reads drawable
 container.addSubview(view)
 
+// Bitmap subtitle overlay (PGS/DVD/DVB/XSUB): above the video,
+// below the text subtitle label; frame set by the renderer from
+// the cue's canvas position scaled into the display rect.
+let bitmapSubView = NSImageView(frame: .zero)
+bitmapSubView.imageScaling = .scaleAxesIndependently
+bitmapSubView.imageAlignment = .alignCenter
+bitmapSubView.isHidden = true
+container.addSubview(bitmapSubView)
+
 let subLabel = NSTextField(labelWithString: "")
 subLabel.font = NSFont.systemFont(ofSize: 28, weight: .semibold)
 subLabel.textColor = .white
@@ -18666,6 +18994,7 @@ NSLayoutConstraint.activate([
 
 let renderer = Renderer(device: device)
 renderer.subtitleLabel = subLabel
+renderer.bitmapSubtitleView = bitmapSubView
 renderer.metalView = view
 view.delegate = renderer
 view.rendererRef = renderer

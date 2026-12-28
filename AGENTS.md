@@ -95,6 +95,9 @@ Current invariants only — history lives in git log.
   residual, static-tile skipping, mip-band detail extract,
   eighth-phase VT, quarter-res blur, governor/adaptive.
 - Alpha monotonic within a pair, no exemption at 1.0.
+- Bitmap subtitles (PGS/DVD/DVB/XSUB) render as a canvas-scaled
+  image overlay; text preferred in auto-select, bitmap wins on
+  screen if both active, empty/transparent display set = clear.
 - Smooth Off repeat draws blit the final-frame cache in every
   post profile: Film grain is per source frame, never a reason
   to re-run tone-map+post at display rate. Letterbox clear
