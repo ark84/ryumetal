@@ -45,9 +45,26 @@ Current invariants only — history lives in git log.
   Profile 5 colour labelled unsupported/approximate.
 - VT interpolation is 8-bit 420v only; 10→8 input dithered
   with a **static seed** (animated seed = NE shimmer).
-  VT phases quarters .25/.5/.75 only — eighth phases killed
-  latency. Exact slot alpha blended from [real0,.25,.5,.75,
-  real1]; RIFE exact phases.
+  VT phases follow presentation steps
+  (round(interval/refresh)): 1 step (source ≥ display) request
+  and compute **no** phase (no VT job, no Flow fallback, not a
+  gen miss); 2 steps (60→120) request only [.5],
+  `numberOfInterpolatedFrames` 1, direct convert, no blend;
+  >2 steps quarters .25/.5/.75 only — eighth phases killed
+  latency — exact slot alpha blended from
+  [real0,.25,.5,.75,real1]; RIFE exact phases. Session pool,
+  gen-cache, winner-cache and hard-fail identities include
+  phase count (winner/hard-fail also rate class).
+- Canvas-first rate classes (`vtRateClass`): high<25 ms pair
+  interval (50/60 fps) and tight-quarters<37 ms (quarters in a
+  30 fps-class 33.3 ms interval, ~20% under proven 24 fps)
+  prefer 1280×720 canvas/content NV12 before native (smaller
+  NE input; native ≤720p already small), exact phases kept,
+  full chain fallback. 24/25 fps stay std native-first (25 fps
+  40.0 ms ≈ 24 fps evidence; no degrade without data). Log AI
+  DETAIL "Gen phase" line: current source fps, display Hz,
+  steps, presented alphas, requested phases, rate class,
+  pair counts by plan/steps, canvas wins by rate class.
 - **VT Pool1 serial is default**: one session, FIFO, pairs in
   PTS order. Pool2 concurrent fed stateful sessions out of
   order and flickered at perfect pacing; Pool2 is A/B test
@@ -82,14 +99,31 @@ Current invariants only — history lives in git log.
   post profile: Film grain is per source frame, never a reason
   to re-run tone-map+post at display rate. Letterbox clear
   writes bars only when post writes the content rect.
-- HDR VT endpoint conversions are cached by identity (phase
-  shared by adjacent slots, real next carried to next pair);
-  key includes generation/size/format/EDR state.
+- HDR endpoint tone-maps are cached by identity on every
+  old/HDR path: VT phase (shared by adjacent slots, or the
+  single .5), real cur/next carry, alpha 0/1 (alpha 1 does not
+  tone-map cur), Blend/VT-miss, Smooth Off repeat, RGBA16
+  real-frame identities; key includes PTS/phase, generation,
+  seek, size, format, EDR state/headroom. Hit/miss/bypass in
+  Log. Fused bypass tone-map+post is exempt (final-frame
+  cache covers its Smooth Off repeats when Blur is off).
+- Old/HDR-path scaler repeat cache: Spatial/Temporal/VT-SR-
+  fallback output cached by presented identity (pair+alpha
+  slot or Smooth Off PTS + settings/size/format/generation/
+  seek); repeat draws encode nothing, Temporal history fed
+  once per identity. Dedicated texture, never `midTexture`;
+  paused/static bypass for accumulation refinement; warmup
+  Spatial hold baked into the cached slot. VT-SR preference
+  on HDR is labelled Temporal fallback (VT-SR is SDR-only).
 
 ## Cache / GPU invariants
 
 - Never discard an encoded command buffer after cache
   mutation; commit it in queue order or roll back.
+- No property `inout` may span a call that reads Renderer
+  texture properties (Swift exclusivity abort: HDR endpoint
+  cache protected list vs `&interpTexture`/`&genHDRTextureA/B`
+  scratch, P5 crash 2026-12-28). Return textures, assign after.
 - Upcoming/slot caches validated by generation + settings
   identity on adoption. Final-frame cache key includes every
   A/B toggle. Template settings are not per-file settings.

@@ -23,9 +23,20 @@ mapping present at up to 120 fps.
   bicubic smoothing on-off. Real and generated frames always use
   the same sharpness, so it cannot alternate between them.
 - **Frame interpolation** — VideoToolbox (macOS 26), RIFE (optional
-  model), optical Flow, or exact-alpha Blend. 24 fps at 120 Hz
-  uses exact slot phases (.2/.4/.6/.8), blended from VT quarter
-  phases and the real endpoints.
+  model), optical Flow, or exact-alpha Blend. VT phases follow
+  presentation steps (pair interval ÷ refresh): one step
+  (source at/above display rate) requests and computes no VT
+  phase at all; two steps (60 fps at 120 Hz) requests only the
+  .5 phase, presented directly; more steps blend the exact
+  slot alpha from VT quarter phases (.25/.5/.75) and the real
+  endpoints (24/25 fps at ~120 Hz: .2/.4/.6/.8; 30 fps: the
+  quarters exactly). Canvas-first rate classes — pair interval
+  under 25 ms (50/60 fps) and quarter-phase pairs under 37 ms
+  (30 fps class) — try a 1280×720 canvas/content NV12 VT input
+  before native size, so the Neural Engine input fits the pair
+  interval; exact phases are kept, the trade is input size
+  (labelled in the Log, full attempt chain remains as
+  fallback). 24/25 fps stay native-first.
 - **Post** — Anime / Film / Off profiles: sharpen, deband, chroma
   reconstruction, grain (Film). Motion blur mixes the previous
   frame at half resolution. With Smooth Off, repeated draws of
@@ -33,7 +44,15 @@ mapping present at up to 120 fps.
   re-running tone-map + post at display rate; Film grain gets a
   new pattern per source frame, not per vsync.
 - **HDR** — PQ/HLG tone mapping to an EDR `rgba16Float` surface
-  when the display reports headroom. Dolby Vision Profile 8 RPU
+  when the display reports headroom. Endpoint tone-maps are
+  cached by identity (VT phase, real cur/next carry, alpha
+  0/1, Blend/VT-miss, Smooth Off repeats): the same frame under
+  the same settings is not tone-mapped twice. On the HDR/old
+  scaler path, Spatial/Temporal output (including the VT-SR
+  preference's Temporal fallback — VT-SR is SDR-only, labelled
+  as such in Stats) is cached by presented identity, so repeat
+  draws encode no scaler pass and Temporal history is never
+  fed duplicates. Dolby Vision Profile 8 RPU
   trims (L8/L2) are applied on the Mac; Profile 5 colour is
   labelled unsupported/approximate. Output is HDR10 PQ / EDR over
   HDMI, not a true Dolby Vision signal to the TV.
