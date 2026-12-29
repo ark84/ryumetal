@@ -7,9 +7,11 @@ Current invariants only — history lives in git log.
 ## Shape
 
 - Single file by design: `Sources/RyuMetal/main.swift`
-  (~18k lines). Do not split without maintainer approval.
+  (~20k lines). Do not split without maintainer approval.
   Search is the map.
 - Swift + Homebrew FFmpeg + Metal/VideoToolbox.
+  Known-good Homebrew FFmpeg: 9.1 (verified 2026-12-30).
+  If playback breaks after a brew upgrade, check this first.
   `./make-app.sh` → `~/Desktop/RyuMetal.app`;
   `swift build -c release` is the compile check
   (~15 s warm, ~200 s cold after restart is normal).

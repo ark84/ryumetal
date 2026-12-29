@@ -5242,7 +5242,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                 perfMissedFrac * 100,
                                 gpu, gpuPeak, interval))
         }
-        lines.append("Detail for AI: press Log, share ~/Desktop/ryumetal-log.txt")
+        lines.append("Detail for AI: press Log, share ~/Desktop/apps/debug-files/ryumetal-log.txt")
         return lines.joined(separator: "\n")
     }
     func detailStatsText() -> String {
@@ -5614,7 +5614,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // full file path, position, every picture setting in plain
     // words, then the full Stats text (GPU/draw/p99/gen hit/
     // detail/blends/scaler/blur/graph ms). Appended to
-    // ~/Desktop/ryumetal-log.txt so a snapshot can be shared as
+    // ~/Desktop/apps/debug-files/ryumetal-log.txt so a snapshot can be shared as
     // text instead of a photo of the Stats panel.
     func logSnapshotText() -> String {
         let fmt = DateFormatter()
@@ -5653,8 +5653,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Append one snapshot; returns the path for the OSD, nil on
     // failure (OSD says so, nothing silently lost).
     func appendLogSnapshot() -> String? {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Desktop/ryumetal-log.txt").path
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop/apps/debug-files")
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("ryumetal-log.txt").path
         let text = logSnapshotText()
         if FileManager.default.fileExists(atPath: path) {
             guard let handle = FileHandle(forWritingAtPath: path)
@@ -18578,7 +18581,7 @@ final class UIController: NSObject {
         statsRightClick.buttonMask = 0x2 // right button
         statsButton.addGestureRecognizer(statsRightClick)
         logButton.target = self; logButton.action = #selector(writeLog)
-        logButton.toolTip = "Save a stats snapshot to ~/Desktop/ryumetal-log.txt (appends each click; share that file instead of a photo)"
+        logButton.toolTip = "Save a stats snapshot to ~/Desktop/apps/debug-files/ryumetal-log.txt (appends each click; share that file instead of a photo)"
         chaptersButton.target = self; chaptersButton.action = #selector(showChaptersMenu(_:))
         chaptersButton.toolTip = "Chapters"
         historyButton.target = self; historyButton.action = #selector(showHistoryMenu(_:))
@@ -19156,7 +19159,7 @@ final class UIController: NSObject {
         if let path = renderer.appendLogSnapshot() {
             showOSD("Log saved: \(path)")
         } else {
-            showOSD("Log failed: could not write ~/Desktop/ryumetal-log.txt")
+            showOSD("Log failed: could not write ~/Desktop/apps/debug-files/ryumetal-log.txt")
         }
         showBar()
     }

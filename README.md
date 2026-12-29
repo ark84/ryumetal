@@ -105,7 +105,7 @@ mapping present at up to 120 fps.
 - **Stats** overlay: plain-words verdicts only — file, playing,
   quality combo, precision, performance OK/dropping + reason.
 - **Log** button (Playback → Save Stats Log, Cmd-L): appends a
-  full counter snapshot to `~/Desktop/ryumetal-log.txt` for
+  full counter snapshot to `~/Desktop/apps/debug-files/ryumetal-log.txt` for
   debugging. Share that file instead of a photo of Stats.
 
 ### Controls (mouse only — no keyboard needed)
@@ -151,7 +151,7 @@ model: `~/Library/Application Support/RyuMetal/RIFE.mlpackage`.
 
 ## Limitations
 
-- Single-file Swift app (~18k lines), a personal player, not a
+- Single-file Swift app (~20k lines), a personal player, not a
   framework. Expect rough edges on untested codecs/containers.
 - No true TV-led Dolby Vision (see HDR above).
 - Output precision: EDR on = 10-bit source → float processing →
